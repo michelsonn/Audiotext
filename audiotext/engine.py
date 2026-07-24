@@ -21,10 +21,10 @@ import traceback
 import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Optional, Sequence
+from typing import Any, Callable, Iterable, Iterator, Optional, Sequence
 
-APP_NAME = "Faster Whisper Batch Transcriber"
-APP_VERSION = "1.0.5"
+APP_NAME = "Audiotext"
+APP_VERSION = "1.1.0"
 APP_DIR = Path(__file__).resolve().parent
 DEFAULT_CONFIG_PATH = APP_DIR / "config.json"
 USER_CONFIG_PATH = APP_DIR / "config.user.json"
@@ -915,7 +915,11 @@ class ModelRuntime:
             )
             safe_print("Модель загружена.\n")
 
-    def transcribe(self, task: Task) -> TaskResult:
+    def transcribe(
+        self,
+        task: Task,
+        progress_callback: Optional[Callable[[int], None]] = None,
+    ) -> TaskResult:
         started = time.monotonic()
         try:
             self.load()
@@ -944,7 +948,21 @@ class ModelRuntime:
                 hotwords=hotwords or None,
                 log_progress=False,
             )
-            raw_segments = list(segments_gen)
+            audio_duration = float(getattr(info, "duration", 0.0) or 0.0)
+            raw_segments = []
+            last_progress = -1
+            for item in segments_gen:
+                raw_segments.append(item)
+                if progress_callback is not None and audio_duration > 0:
+                    # Segment end timestamps use the original audio timeline.
+                    # Reserve the final 5% for output generation and disk writes.
+                    progress = max(1, min(95, int(float(item.end) / audio_duration * 95)))
+                    if progress > last_progress:
+                        progress_callback(progress)
+                        last_progress = progress
+            if progress_callback is not None and last_progress < 95:
+                progress_callback(95)
+
             segments: list[SegmentData] = []
             for item in raw_segments:
                 text = normalize_text(item.text)
@@ -962,8 +980,9 @@ class ModelRuntime:
                         temperature=getattr(item, "temperature", None),
                     )
                 )
-            audio_duration = getattr(info, "duration", None)
             duration_after_vad = getattr(info, "duration_after_vad", None)
+            if progress_callback is not None:
+                progress_callback(97)
             payload = build_json_payload(
                 task,
                 segments,
@@ -974,6 +993,8 @@ class ModelRuntime:
                 model_path=self.model_reference,
             )
             write_requested_outputs(task, segments, payload)
+            if progress_callback is not None:
+                progress_callback(100)
             return TaskResult(
                 source=task.source,
                 output_base=task.output_base,
@@ -1011,12 +1032,21 @@ def load_hotwords(config: dict[str, Any]) -> str:
     return ", ".join(word for word in words if word and not word.startswith("#"))
 
 
-def process_task(task: Task, runtime: ModelRuntime, config: dict[str, Any]) -> TaskResult:
+def process_task(
+    task: Task,
+    runtime: ModelRuntime,
+    config: dict[str, Any],
+    progress_callback: Optional[Callable[[int], None]] = None,
+) -> TaskResult:
     started = time.monotonic()
     try:
         if task.action == "regenerate_from_json":
+            if progress_callback is not None:
+                progress_callback(50)
             segments, payload = segments_from_json(task.json_path)
             write_requested_outputs(task, segments, payload)
+            if progress_callback is not None:
+                progress_callback(100)
             return TaskResult(
                 source=task.source,
                 output_base=task.output_base,
@@ -1027,6 +1057,8 @@ def process_task(task: Task, runtime: ModelRuntime, config: dict[str, Any]) -> T
                 message="Недостающие файлы восстановлены из JSON",
             )
         if task.action == "regenerate_from_srt":
+            if progress_callback is not None:
+                progress_callback(40)
             segments = parse_srt(task.srt_path)
             if not segments and task.srt_path.stat().st_size > 0:
                 raise ValueError("Не удалось разобрать существующий SRT")
@@ -1037,6 +1069,8 @@ def process_task(task: Task, runtime: ModelRuntime, config: dict[str, Any]) -> T
                 source_kind="reconstructed_from_srt",
             )
             write_requested_outputs(task, segments, payload)
+            if progress_callback is not None:
+                progress_callback(100)
             return TaskResult(
                 source=task.source,
                 output_base=task.output_base,
@@ -1046,7 +1080,7 @@ def process_task(task: Task, runtime: ModelRuntime, config: dict[str, Any]) -> T
                 segments_count=len(segments),
                 message="TXT/JSON восстановлены из существующего SRT",
             )
-        return runtime.transcribe(task)
+        return runtime.transcribe(task, progress_callback)
     except Exception as exc:
         logging.exception("Ошибка обработки %s", task.source)
         return TaskResult(

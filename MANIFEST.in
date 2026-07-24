@@ -2,5 +2,10 @@ include LICENSE
 include README.md
 include CHANGELOG.md
 include THIRD_PARTY_NOTICES.md
+include BUILD_EXE.bat
+include BUILD_INSTALLER.bat
+include BUILD_RELEASE.bat
+include RUN_DEV.bat
 recursive-include resources *
 recursive-include docs *.md
+recursive-include installer *.iss

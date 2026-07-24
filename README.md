@@ -2,16 +2,9 @@
 
 **Audiotext** — бесплатный многопоточный транскрибатор аудио для Windows на базе Faster Whisper.
 
-Он рассчитан на локальную обработку больших наборов файлов с NVIDIA GPU: файлы не отправляются в облако, а результаты сохраняются в TXT, SRT и JSON. 
+Он рассчитан на локальную обработку больших наборов файлов с NVIDIA GPU: файлы не отправляются в облако, а результаты сохраняются в TXT, SRT и JSON.
 
-Ключевые особенности:
-
-- возможность запуска транскрибации в параллельных потоках (воркерах) в количестве от 1 до 32 штук (например: RTX 5070 Ti 16GB при использовании 10 воркеров загружена только на 40-50%), что очень сильно ускоряет работу;
-- во время транскрибации нескольких файлов локальная модель постоянно находится в памяти и не "перезагружается" при переходе к новому файлу, что значительно ускоряет весь процесс.
-
-> Текущий статус: первая публичная версия. Программа уже используется автором в реальной пакетной обработке, но перед массовым распространением желательно дополнительное тестирование на разных компьютерах.
-
-<img width="720" height="465" alt="screen" src="https://github.com/user-attachments/assets/79cb3da4-d46e-43fa-ba47-f9a54b5c32b5" />
+> Текущий статус: ранняя публичная версия. Программа уже используется автором в реальной пакетной обработке, но перед массовым распространением желательно дополнительное тестирование на разных компьютерах.
 
 ## Возможности
 
@@ -21,12 +14,13 @@
 - drag-and-drop;
 - очередь заданий;
 - от 1 до 32 параллельных воркеров;
-- VAD для пропуска тишины;
-- экспорт TXT, SRT и JSON;
+- VAD для пропуска тишины (включается пользователем);
+- экспорт TXT, SRT и JSON — нужные форматы выбираются перед запуском;
 - сохранение структуры исходных папок;
 - пропуск уже готовых результатов;
 - остановка после текущих заданий;
 - восстановление незавершённой очереди;
+- реальный прогресс по каждому файлу на основе обработанной временной шкалы аудио;
 - русский и английский интерфейс;
 - portable-хранение моделей и настроек рядом с программой;
 - загрузка рекомендованных моделей из интерфейса.
@@ -39,13 +33,13 @@
 mobiuslabsgmbh/faster-whisper-large-v3-turbo
 ```
 
-При первом использовании модель загружается автоматически. Она не входит в репозиторий.
+При первом использовании модель загружается автоматически. Она не входит в репозиторий и не должна добавляться в Git.
 
 ## Системные требования
 
 - Windows 10/11 x64;
 - современный Python 3 для запуска исходников;
-- NVIDIA GPU с совместимыми CUDA-драйверами (рекомендуется RTX 3050 6GB или новее);
+- NVIDIA GPU с совместимыми CUDA-драйверами;
 - достаточно свободного места для моделей и результатов;
 - интернет при первой загрузке выбранной модели.
 
@@ -79,6 +73,22 @@ dist\Audiotext\
 
 Распространять нужно **всю папку `dist\Audiotext`**, а не один файл `Audiotext.exe`.
 
+## Сборка установщика
+
+Для установщика используется Inno Setup 6. После установки Inno Setup запустите:
+
+```bat
+BUILD_RELEASE.bat
+```
+
+Скрипт сначала соберёт приложение, затем создаст:
+
+```text
+release\Audiotext_Setup_1.1.0.exe
+```
+
+Установщик ставит Audiotext в пользовательскую папку `%LOCALAPPDATA%\Programs\Audiotext`, поэтому приложение может сохранять модели и настройки без прав администратора.
+
 ## Portable-структура
 
 После запуска рядом с программой создаются:
@@ -101,10 +111,10 @@ Audiotext\
 3. Упакуйте целиком `dist\Audiotext` в файл вида:
 
 ```text
-Audiotext-1.0.6-windows-x64.zip
+Audiotext-1.1.0-windows-x64.zip
 ```
 
-4. Создайте GitHub Release с тегом `v1.0.6` и приложите ZIP.
+4. Создайте GitHub Release с тегом `v1.1.0` и приложите ZIP и `Audiotext_Setup_1.1.0.exe`.
 5. Не добавляйте модели, `.venv`, `.buildenv`, `build`, `dist` и пользовательские настройки в сам репозиторий.
 
 Подробная последовательность: [`docs/GITHUB_PUBLISHING.md`](docs/GITHUB_PUBLISHING.md).
@@ -115,6 +125,7 @@ Audiotext-1.0.6-windows-x64.zip
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — архитектура;
 - [`docs/DEVELOPMENT_HISTORY.md`](docs/DEVELOPMENT_HISTORY.md) — история разработки;
 - [`docs/CONTINUATION_GUIDE.md`](docs/CONTINUATION_GUIDE.md) — продолжение проекта;
+- [`docs/INSTALLER.md`](docs/INSTALLER.md) — сборка и устройство установщика;
 - [`CHANGELOG.md`](CHANGELOG.md) — изменения по версиям;
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — участие в разработке;
 - [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) — сторонние компоненты.
@@ -137,6 +148,6 @@ Audiotext is a free, open-source, multi-worker Windows audio transcription appli
 
 Main features include file/folder queues, drag-and-drop, 1–32 workers, VAD, TXT/SRT/JSON export, mirrored output folders, resumable queues, bilingual UI, portable settings, and in-app model download.
 
-Run from source with `RUN_DEV.bat`; build the portable application with `BUILD_EXE.bat`. The complete output folder under `dist\Audiotext` must be distributed, not the executable alone.
+Run from source with `RUN_DEV.bat`; build the portable application with `BUILD_EXE.bat`, or build the Windows installer with `BUILD_RELEASE.bat`. The complete output folder under `dist\Audiotext` must be distributed, not the executable alone.
 
 Audiotext source code is licensed under MIT. Third-party libraries and models remain under their respective licenses.

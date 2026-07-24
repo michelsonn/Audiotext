@@ -2,6 +2,9 @@
 setlocal EnableExtensions
 cd /d "%~dp0"
 
+set "NO_PAUSE=0"
+if /I "%~1"=="--no-pause" set "NO_PAUSE=1"
+
 echo =============================================================
 echo Audiotext - Windows portable EXE build
 echo =============================================================
@@ -24,8 +27,7 @@ if not defined BOOTSTRAP_PY (
 if not defined BOOTSTRAP_PY (
   echo ERROR: Python was not found.
   echo Start RUN_DEV.bat once or install Python 3.11/3.12 x64.
-  pause
-  exit /b 1
+  goto :error
 )
 
 if not exist ".buildenv\Scripts\python.exe" (
@@ -44,7 +46,7 @@ if errorlevel 1 goto :error
 ".buildenv\Scripts\python.exe" -m pip install -r requirements-build.txt
 if errorlevel 1 goto :error
 
-echo Cleaning previous build...
+echo Cleaning previous application build...
 rmdir /s /q build 2>nul
 rmdir /s /q dist 2>nul
 
@@ -57,12 +59,12 @@ echo =============================================================
 echo READY: dist\Audiotext\Audiotext.exe
 echo Copy the whole dist\Audiotext folder, not only Audiotext.exe.
 echo =============================================================
-pause
+if "%NO_PAUSE%"=="0" pause
 exit /b 0
 
 :error
 echo.
 echo ERROR: Audiotext EXE build failed.
 echo Copy the complete error text from this window for diagnosis.
-pause
+if "%NO_PAUSE%"=="0" pause
 exit /b 1

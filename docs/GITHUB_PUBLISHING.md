@@ -62,14 +62,14 @@ dist\Audiotext
 в:
 
 ```text
-Audiotext-1.0.6-windows-x64.zip
+Audiotext-1.1.0-windows-x64.zip
 ```
 
 ## 6. GitHub Release
 
 1. Откройте **Releases → Draft a new release**.
-2. Создайте тег `v1.0.6`.
-3. Название: `Audiotext 1.0.6`.
+2. Создайте тег `v1.1.0`.
+3. Название: `Audiotext 1.1.0`.
 4. Вставьте текст из `.github/RELEASE_TEMPLATE.md` и отредактируйте его.
 5. Прикрепите portable ZIP.
 6. Отметьте релиз как pre-release, пока он не проверен на нескольких компьютерах.
@@ -81,3 +81,7 @@ Audiotext-1.0.6-windows-x64.zip
 - создавайте отдельный тег для каждой публичной версии;
 - не заменяйте незаметно уже опубликованный ZIP: выпускайте новую версию;
 - не коммитьте скачанные модели и пользовательские данные.
+
+## Установщик
+
+После сборки portable-версии запустите `BUILD_INSTALLER.bat` либо сразу `BUILD_RELEASE.bat`. В GitHub Release приложите `release\Audiotext_Setup_1.1.0.exe` вместе с portable ZIP.

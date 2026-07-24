@@ -150,6 +150,7 @@ TEXT = {
         "finished": "Обработка завершена", "no_gpu": "NVIDIA GPU/CUDA не обнаружены или недоступны.",
         "advanced": "Расширенные настройки", "open_output": "Открыть папку результата",
         "folder_mode_hint": "Папка сканируется рекурсивно. Существующие корректные результаты пропускаются.",
+        "select_output": "Выберите хотя бы один формат результата: TXT, SRT или JSON.",
     },
     "en": {
         "files": "Files", "folders": "Folders", "settings": "Settings",
@@ -168,6 +169,7 @@ TEXT = {
         "resume_text": "Unfinished jobs were found. Continue?", "finished": "Processing completed",
         "no_gpu": "NVIDIA GPU/CUDA is unavailable.", "advanced": "Advanced settings",
         "open_output": "Open output folder", "folder_mode_hint": "The folder is scanned recursively. Valid existing outputs are skipped.",
+        "select_output": "Select at least one output format: TXT, SRT, or JSON.",
     }
 }
 
@@ -218,6 +220,7 @@ class DropTable(QTableWidget):
 class ProcessingThread(QThread):
     itemStarted = Signal(int)
     itemFinished = Signal(int, bool, str, str)
+    itemProgress = Signal(int, int)
     overall = Signal(int, int)
     fatal = Signal(str)
 
@@ -262,7 +265,16 @@ class ProcessingThread(QThread):
                     if isinstance(task_or_result, engine.TaskResult):
                         self.itemFinished.emit(i, True, task_or_result.message, str(task_or_result.output_base))
                         done_count += 1; self.overall.emit(done_count, len(pending)); continue
-                    futures[pool.submit(engine.process_task, task_or_result, runtime, self.config)] = i
+                    def progress_callback(value: int, item_index: int = i) -> None:
+                        self.itemProgress.emit(item_index, value)
+
+                    futures[pool.submit(
+                        engine.process_task,
+                        task_or_result,
+                        runtime,
+                        self.config,
+                        progress_callback,
+                    )] = i
                 for future in as_completed(futures):
                     i = futures[future]
                     result = future.result()
@@ -378,8 +390,13 @@ class MainWindow(QMainWindow):
         self.workers.setKeyboardTracking(False)
         self.workers.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         self.workers.setValue(int(self.settings.value("workers", 2)))
-        self.vad = QCheckBox(); self.vad.setChecked(self.settings.value("vad", True, type=bool)); self.force = QCheckBox(); self.force.setChecked(False)
-        self.txt = QCheckBox("TXT"); self.txt.setChecked(True); self.srt = QCheckBox("SRT"); self.srt.setChecked(True); self.js = QCheckBox("JSON"); self.js.setChecked(True)
+        # All processing options start unchecked. The user explicitly chooses
+        # what should be produced for the current run.
+        self.vad = QCheckBox(); self.vad.setChecked(False)
+        self.force = QCheckBox(); self.force.setChecked(False)
+        self.txt = QCheckBox("TXT"); self.txt.setChecked(False)
+        self.srt = QCheckBox("SRT"); self.srt.setChecked(False)
+        self.js = QCheckBox("JSON"); self.js.setChecked(False)
         qf.addWidget(QLabel("Model"),0,0); qf.addWidget(self.model,0,1,1,3); qf.addWidget(QLabel("Workers"),1,0); qf.addWidget(self.workers,1,1); qf.addWidget(self.vad,1,2); qf.addWidget(self.force,1,3); qf.addWidget(self.txt,2,1); qf.addWidget(self.srt,2,2); qf.addWidget(self.js,2,3)
         self.start_btn = QPushButton(); self.start_btn.clicked.connect(self.start_processing); self.stop_btn = QPushButton(); self.stop_btn.setEnabled(False); self.stop_btn.clicked.connect(self.stop_processing)
         self.overall = QProgressBar(); self.overall.setRange(0,100); self.status_label = QLabel("")
@@ -605,21 +622,87 @@ class MainWindow(QMainWindow):
         model_path=self.settings.value("model_path",""); model_ref=model_path if model_path and Path(model_path).is_dir() else selected_model_ref(self.model)
         return {
             "model":{"name":model_ref,"device":"cuda","device_index":0,"compute_type":"float16","download_root":str(models_root()),"search_buzz_cache":False,"local_path":model_path or ""},
-            "transcription":{"language":self.settings.value("recognition_language","ru"),"task":"transcribe","beam_size":5,"best_of":5,"temperature":[0.0,0.2,0.4,0.6,0.8,1.0],"condition_on_previous_text":True,"hotwords_file":"","vad":{"parameters":{"threshold":0.5,"min_silence_duration_ms":2000,"speech_pad_ms":400}}},
+            "transcription":{"language":self.settings.value("recognition_language","ru"),"task":"transcribe","beam_size":5,"best_of":5,"temperature":[0.0,0.2,0.4,0.6,0.8,1.0],"condition_on_previous_text":True,"hotwords_file":"","vad":{"enabled":self.vad.isChecked(),"parameters":{"threshold":0.5,"min_silence_duration_ms":2000,"speech_pad_ms":400}}},
             "cuda":{"extra_dll_dirs":[]},"output":{"write_txt":self.txt.isChecked(),"write_srt":self.srt.isChecked(),"write_json":self.js.isChecked()}
         }
     def start_processing(self):
         selected=[q for q in self.items if q.status in ("waiting","error")]
-        if not selected: return
-        self.settings.setValue("workers",self.workers.value()); self.settings.setValue("vad",self.vad.isChecked()); self.settings.setValue("model_ref",selected_model_ref(self.model))
-        prevent_sleep(True); self.start_btn.setEnabled(False); self.stop_btn.setEnabled(True); self.worker_thread=ProcessingThread(selected,self.build_config(),self.workers.value(),self.vad.isChecked(),{"txt":self.txt.isChecked(),"srt":self.srt.isChecked(),"json":self.js.isChecked()},self.force.isChecked())
-        mapping={id(q):self.items.index(q) for q in selected}; self._run_items=selected; self.worker_thread.itemStarted.connect(lambda i:self.mark_started(mapping[id(selected[i])]))
-        self.worker_thread.itemFinished.connect(lambda i,ok,msg,out:self.mark_finished(mapping[id(selected[i])],ok,msg,out)); self.worker_thread.overall.connect(self.update_overall); self.worker_thread.fatal.connect(self.show_fatal); self.worker_thread.finished.connect(self.run_finished); self.worker_thread.start()
+        if not selected:
+            return
+        if not (self.txt.isChecked() or self.srt.isChecked() or self.js.isChecked()):
+            QMessageBox.warning(self, APP_NAME, self.t("select_output"))
+            return
+        self.settings.setValue("workers",self.workers.value())
+        self.settings.setValue("model_ref",selected_model_ref(self.model))
+        prevent_sleep(True)
+        self.start_btn.setEnabled(False)
+        self.stop_btn.setEnabled(True)
+        self.worker_thread=ProcessingThread(
+            selected,
+            self.build_config(),
+            self.workers.value(),
+            self.vad.isChecked(),
+            {"txt":self.txt.isChecked(),"srt":self.srt.isChecked(),"json":self.js.isChecked()},
+            self.force.isChecked(),
+        )
+        mapping={id(q):self.items.index(q) for q in selected}
+        self._run_items=selected
+        self._run_indices=[mapping[id(q)] for q in selected]
+        self._completed_in_run=0
+        self.overall.setValue(0)
+        self.status_label.setText(f"0/{len(selected)}")
+        self.worker_thread.itemStarted.connect(lambda i:self.mark_started(mapping[id(selected[i])]))
+        self.worker_thread.itemProgress.connect(lambda i,p:self.mark_progress(mapping[id(selected[i])],p))
+        self.worker_thread.itemFinished.connect(lambda i,ok,msg,out:self.mark_finished(mapping[id(selected[i])],ok,msg,out))
+        self.worker_thread.overall.connect(self.update_overall)
+        self.worker_thread.fatal.connect(self.show_fatal)
+        self.worker_thread.finished.connect(self.run_finished)
+        self.worker_thread.start()
+
     def stop_processing(self):
-        if self.worker_thread: self.worker_thread.request_soft_stop(); self.stop_btn.setEnabled(False)
-    def mark_started(self,i): self.items[i].status="running"; self.items[i].progress=10; self.refresh_table(); self.save_queue()
-    def mark_finished(self,i,ok,msg,out): self.items[i].status="done" if ok else "error"; self.items[i].progress=100 if ok else 0; self.items[i].message=msg; self.refresh_table(); self.save_queue()
-    def update_overall(self,d,t): self.overall.setValue(int(d*100/max(1,t))); self.status_label.setText(f"{d}/{t}")
+        if self.worker_thread:
+            self.worker_thread.request_soft_stop()
+            self.stop_btn.setEnabled(False)
+
+    def mark_started(self, i):
+        self.items[i].status = "running"
+        self.items[i].progress = 0
+        self.refresh_table()
+        self._refresh_overall_progress()
+        self.save_queue()
+
+    def mark_progress(self, i, progress):
+        if not (0 <= i < len(self.items)):
+            return
+        value = max(0, min(99, int(progress)))
+        if value <= self.items[i].progress:
+            return
+        self.items[i].progress = value
+        cell = self.table.item(i, 2)
+        if cell is not None:
+            cell.setText(f"{value}%")
+        self._refresh_overall_progress()
+
+    def mark_finished(self, i, ok, msg, out):
+        self.items[i].status = "done" if ok else "error"
+        if ok:
+            self.items[i].progress = 100
+        self.items[i].message = msg
+        self.refresh_table()
+        self._refresh_overall_progress()
+        self.save_queue()
+
+    def _refresh_overall_progress(self):
+        indices = getattr(self, "_run_indices", [])
+        if not indices:
+            return
+        total = sum(self.items[index].progress for index in indices if 0 <= index < len(self.items))
+        self.overall.setValue(int(total / len(indices)))
+
+    def update_overall(self, d, t):
+        self._completed_in_run = d
+        self.status_label.setText(f"{d}/{t}")
+        self._refresh_overall_progress()
     def show_fatal(self,text): QMessageBox.critical(self,APP_NAME,text)
     def run_finished(self):
         prevent_sleep(False); self.start_btn.setEnabled(True); self.stop_btn.setEnabled(False); self.tray.showMessage(APP_NAME,self.t("finished"),QSystemTrayIcon.Information,5000); self.save_queue()

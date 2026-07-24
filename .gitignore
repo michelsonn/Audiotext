@@ -32,3 +32,5 @@ desktop.ini
 
 # Local release archives
 Audiotext-*-windows-x64.zip
+release/
+Audiotext_Setup_*.exe
