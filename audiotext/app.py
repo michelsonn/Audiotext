@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import contextlib
 import ctypes
+import datetime as dt
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -17,13 +20,14 @@ from PySide6.QtGui import QAction, QDesktopServices, QIcon
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
     QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
-    QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
+    QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QProgressDialog, QPushButton,
     QAbstractSpinBox, QHeaderView, QSpinBox, QSplitter, QStyle, QSystemTrayIcon, QTabWidget, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget
 )
 
 from . import __version__
 from . import engine
+from . import nvidia_runtime
 
 APP_NAME = "Audiotext"
 ORG_NAME = "Mikhail Zuev"
@@ -100,6 +104,39 @@ def models_root() -> Path:
     return p
 
 
+CURRENT_LOG_PATH: Path | None = None
+
+
+def setup_gui_logging() -> Path:
+    """Create a persistent GUI log so worker exceptions are never lost."""
+    global CURRENT_LOG_PATH
+    logs_dir = data_root() / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    CURRENT_LOG_PATH = logs_dir / f"audiotext_{stamp}.log"
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    for handler in list(root.handlers):
+        root.removeHandler(handler)
+        with contextlib.suppress(Exception):
+            handler.close()
+    handler = logging.FileHandler(CURRENT_LOG_PATH, encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s | %(levelname)s | %(threadName)s | %(message)s"))
+    root.addHandler(handler)
+    logging.info("Audiotext %s started", __version__)
+    logging.info("Executable: %s", sys.executable)
+    logging.info("Application root: %s", app_root())
+    return CURRENT_LOG_PATH
+
+
+def latest_log_path() -> Path | None:
+    if CURRENT_LOG_PATH and CURRENT_LOG_PATH.exists():
+        return CURRENT_LOG_PATH
+    logs_dir = data_root() / "logs"
+    candidates = sorted(logs_dir.glob("*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
+    return candidates[0] if candidates else None
+
+
 def legacy_data_root() -> Path:
     return Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local")) / APP_NAME
 
@@ -151,6 +188,11 @@ TEXT = {
         "advanced": "Расширенные настройки", "open_output": "Открыть папку результата",
         "folder_mode_hint": "Папка сканируется рекурсивно. Существующие корректные результаты пропускаются.",
         "select_output": "Выберите хотя бы один формат результата: TXT, SRT или JSON.",
+        "runtime_missing_title": "Не хватает компонентов NVIDIA",
+        "runtime_install": "Audiotext не нашёл полный комплект CUDA 12 / cuDNN 9. Скачать официальный NVIDIA runtime автоматически?",
+        "runtime_ready": "Компоненты NVIDIA установлены. Запускаю обработку.",
+        "vc_missing": "Не найден Microsoft Visual C++ Runtime x64. Открыть официальный установщик Microsoft? После установки снова нажмите «Запустить».",
+        "errors_done": "Обработка завершена с ошибками",
     },
     "en": {
         "files": "Files", "folders": "Folders", "settings": "Settings",
@@ -170,6 +212,11 @@ TEXT = {
         "no_gpu": "NVIDIA GPU/CUDA is unavailable.", "advanced": "Advanced settings",
         "open_output": "Open output folder", "folder_mode_hint": "The folder is scanned recursively. Valid existing outputs are skipped.",
         "select_output": "Select at least one output format: TXT, SRT, or JSON.",
+        "runtime_missing_title": "NVIDIA components are missing",
+        "runtime_install": "Audiotext could not find a complete CUDA 12 / cuDNN 9 runtime. Download the official NVIDIA runtime automatically?",
+        "runtime_ready": "NVIDIA components are installed. Starting processing.",
+        "vc_missing": "Microsoft Visual C++ Runtime x64 was not found. Open the official Microsoft installer? After installation, press Start again.",
+        "errors_done": "Processing finished with errors",
     }
 }
 
@@ -282,7 +329,46 @@ class ProcessingThread(QThread):
                     self.itemFinished.emit(i, ok, result.message, str(result.output_base))
                     done_count += 1; self.overall.emit(done_count, len(pending))
         except Exception:
+            logging.exception("Критическая ошибка ProcessingThread")
             self.fatal.emit(traceback.format_exc())
+
+
+class RuntimeInstallThread(QThread):
+    progressValue = Signal(int)
+    progressText = Signal(str)
+    completed = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, runtime_dir: Path, cache_dir: Path, missing: list[str]):
+        super().__init__()
+        self.runtime_dir = runtime_dir
+        self.cache_dir = cache_dir
+        self.missing = missing
+        self._cancel = threading.Event()
+
+    def request_cancel(self):
+        self._cancel.set()
+
+    def run(self):
+        try:
+            def on_progress(done: int, total: int) -> None:
+                value = 0 if total <= 0 else max(0, min(100, int(done * 100 / total)))
+                self.progressValue.emit(value)
+
+            manifest = nvidia_runtime.install_runtime(
+                self.runtime_dir,
+                self.cache_dir,
+                missing_dlls=self.missing,
+                progress=on_progress,
+                status=self.progressText.emit,
+                cancelled=self._cancel.is_set,
+            )
+            self.completed.emit(json.dumps(manifest, ensure_ascii=False))
+        except nvidia_runtime.RuntimeInstallCancelled:
+            self.failed.emit("Установка NVIDIA runtime отменена")
+        except Exception:
+            logging.exception("Не удалось установить NVIDIA runtime")
+            self.failed.emit(traceback.format_exc())
 
 
 class ModelDownloadThread(QThread):
@@ -297,7 +383,9 @@ class ModelDownloadThread(QThread):
             self.progressText.emit(f"Downloading {self.repo_id}…")
             path = snapshot_download(repo_id=self.repo_id, local_dir=str(self.target))
             self.completed.emit(path)
-        except Exception as exc: self.failed.emit(f"{type(exc).__name__}: {exc}")
+        except Exception as exc:
+            logging.exception("Ошибка загрузки модели %s", self.repo_id)
+            self.failed.emit(f"{type(exc).__name__}: {exc}")
 
 
 class PreviewDialog(QDialog):
@@ -310,6 +398,31 @@ class PreviewDialog(QDialog):
             except Exception as exc: edit.setPlainText(str(exc))
             tabs.addTab(edit, title)
         lay = QVBoxLayout(self); lay.addWidget(tabs)
+
+
+class ErrorDetailsDialog(QDialog):
+    def __init__(self, item: QueueItem, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Audiotext — Ошибка")
+        self.resize(820, 430)
+        text = QPlainTextEdit()
+        text.setReadOnly(True)
+        log_path = latest_log_path()
+        text.setPlainText(
+            f"Файл: {item.source}\n\nОшибка:\n{item.message or 'Подробности не записаны'}"
+            + (f"\n\nЛог:\n{log_path}" if log_path else "")
+        )
+        row = QHBoxLayout()
+        open_logs = QPushButton("Открыть папку логов")
+        open_logs.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(data_root() / "logs"))))
+        close = QPushButton("Закрыть")
+        close.clicked.connect(self.accept)
+        row.addWidget(open_logs)
+        row.addStretch()
+        row.addWidget(close)
+        layout = QVBoxLayout(self)
+        layout.addWidget(text)
+        layout.addLayout(row)
 
 
 class SettingsDialog(QDialog):
@@ -325,7 +438,7 @@ class SettingsDialog(QDialog):
         self.model_combo = QComboBox(); populate_model_combo(self.model_combo, str(settings.value("model_ref", DEFAULT_MODEL_REF))); mf.addRow("Модель", self.model_combo)
         row = QHBoxLayout(); self.model_path = QLineEdit(settings.value("model_path", "")); b = QPushButton("Указать…"); b.clicked.connect(self.browse_model); row.addWidget(self.model_path); row.addWidget(b); mf.addRow("Локальная папка", row)
         self.download_btn = QPushButton("Скачать выбранную модель"); self.download_btn.clicked.connect(self.download_model); self.download_status = QLabel(""); mf.addRow(self.download_btn); mf.addRow(self.download_status)
-        df = QVBoxLayout(self.diag); self.diag_text = QPlainTextEdit(); self.diag_text.setReadOnly(True); btn = QPushButton("Запустить диагностику"); btn.clicked.connect(self.run_diag); exp = QPushButton("Экспортировать отчёт"); exp.clicked.connect(self.export_diag); df.addWidget(btn); df.addWidget(self.diag_text); df.addWidget(exp)
+        df = QVBoxLayout(self.diag); self.diag_text = QPlainTextEdit(); self.diag_text.setReadOnly(True); btn = QPushButton("Запустить диагностику"); btn.clicked.connect(self.run_diag); exp = QPushButton("Экспортировать отчёт"); exp.clicked.connect(self.export_diag); logs = QPushButton("Открыть папку логов"); logs.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(data_root() / "logs")))); df.addWidget(btn); df.addWidget(self.diag_text); df.addWidget(exp); df.addWidget(logs)
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel); buttons.accepted.connect(self.save); buttons.rejected.connect(self.reject)
         lay = QVBoxLayout(self); lay.addWidget(self.tabs); lay.addWidget(buttons)
 
@@ -342,17 +455,46 @@ class SettingsDialog(QDialog):
         self.dl.completed.connect(lambda p: (self.model_path.setText(p), self.download_status.setText("Готово"), self.download_btn.setEnabled(True)))
         self.dl.failed.connect(lambda e: (self.download_status.setText(e), self.download_btn.setEnabled(True))); self.dl.start()
     def run_diag(self):
-        lines = [f"Audiotext {__version__}", f"Python: {sys.version}", f"Executable: {sys.executable}", f"Data: {data_root()}", f"Models: {models_root()}", f"Legacy data: {legacy_data_root()}"]
+        lines = [
+            f"Audiotext {__version__}",
+            f"Python: {sys.version}",
+            f"Executable: {sys.executable}",
+            f"Application root: {app_root()}",
+            f"Data: {data_root()}",
+            f"Models: {models_root()}",
+            f"Managed CUDA runtime: {app_root() / 'runtime' / 'cuda'}",
+            f"Visual C++ Runtime: {'OK' if nvidia_runtime.visual_cpp_runtime_available() else 'MISSING'}",
+        ]
         try:
             r = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader"], capture_output=True, text=True, timeout=15)
             lines += ["NVIDIA: " + (r.stdout.strip() or r.stderr.strip())]
-        except Exception as exc: lines += ["NVIDIA: ERROR " + str(exc)]
+        except Exception as exc:
+            lines += ["NVIDIA: ERROR " + str(exc)]
+
+        report = engine.cuda_runtime_load_report({"runtime": {"cuda_dll_dirs": []}, "cuda": {"extra_dll_dirs": []}})
+        lines.append("CUDA runtime: " + ("OK" if report["ok"] else "ERROR"))
+        for name in engine.CUDA_REQUIRED_DLLS:
+            location = report['found'].get(name, 'MISSING')
+            load_error = report.get('load_errors', {}).get(name)
+            lines.append(f"  {name}: {location}")
+            if load_error:
+                lines.append(f"    LOAD ERROR: {load_error}")
+        lines.append("CUDA search paths:")
+        lines.extend(f"  {path}" for path in report["directories"])
+
         try:
-            import ctranslate2; lines += [f"CTranslate2: {ctranslate2.__version__}", f"CUDA devices: {ctranslate2.get_cuda_device_count()}"]
-        except Exception as exc: lines += ["CTranslate2: ERROR " + str(exc)]
+            engine.configure_cuda_dll_search({"runtime": {"cuda_dll_dirs": []}, "cuda": {"extra_dll_dirs": []}})
+            import ctranslate2
+            lines += [f"CTranslate2: {ctranslate2.__version__}", f"CUDA devices: {ctranslate2.get_cuda_device_count()}"]
+        except Exception as exc:
+            lines += ["CTranslate2: ERROR " + str(exc)]
         try:
-            import faster_whisper; lines += [f"faster-whisper: {getattr(faster_whisper, '__version__', 'installed')}"]
-        except Exception as exc: lines += ["faster-whisper: ERROR " + str(exc)]
+            import faster_whisper
+            lines += [f"faster-whisper: {getattr(faster_whisper, '__version__', 'installed')}"]
+        except Exception as exc:
+            lines += ["faster-whisper: ERROR " + str(exc)]
+        log_path = latest_log_path()
+        lines.append(f"Current log: {log_path or 'none'}")
         self.diag_text.setPlainText("\n".join(lines))
     def export_diag(self):
         p, _ = QFileDialog.getSaveFileName(self, "Save report", str(Path.home()/"Audiotext_diagnostics.txt"), "Text (*.txt)")
@@ -365,7 +507,7 @@ class SettingsDialog(QDialog):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__(); self.settings = portable_settings(); self.lang = self.settings.value("ui_language", "ru")
-        self.items: list[QueueItem] = []; self.worker_thread = None; self.setWindowTitle(f"Audiotext {__version__}"); self.resize(1180, 760)
+        self.items: list[QueueItem] = []; self.worker_thread = None; self.runtime_thread = None; self.runtime_dialog = None; self.setWindowTitle(f"Audiotext {__version__}"); self.resize(1180, 760)
         icon = QIcon(str(resource_path("Audiotext.ico"))); self.setWindowIcon(icon)
         self._build_ui(); self._build_tray(icon); self._apply_style(); self._restore_table_columns(); self.restore_state(); self.retranslate()
 
@@ -591,9 +733,14 @@ class MainWindow(QMainWindow):
         self.refresh_table(); self.save_queue()
     def refresh_table(self):
         self.table.setRowCount(len(self.items))
-        for r,q in enumerate(self.items):
-            vals=[q.source.name,self.t(q.status),str(q.progress)+"%",str(q.output_base.parent)]
-            for c,v in enumerate(vals): self.table.setItem(r,c,QTableWidgetItem(v))
+        for r, q in enumerate(self.items):
+            progress_text = self.t("error") if q.status == "error" else f"{q.progress}%"
+            vals = [q.source.name, self.t(q.status), progress_text, str(q.output_base.parent)]
+            for c, v in enumerate(vals):
+                item = QTableWidgetItem(v)
+                if q.message and q.status == "error":
+                    item.setToolTip(q.message)
+                self.table.setItem(r, c, item)
         # Не пересчитываем ширину автоматически: пользователь может свободно менять её мышью.
     def remove_selected(self):
         rows=sorted({i.row() for i in self.table.selectedIndexes()}, reverse=True)
@@ -623,14 +770,92 @@ class MainWindow(QMainWindow):
         return {
             "model":{"name":model_ref,"device":"cuda","device_index":0,"compute_type":"float16","download_root":str(models_root()),"search_buzz_cache":False,"local_path":model_path or ""},
             "transcription":{"language":self.settings.value("recognition_language","ru"),"task":"transcribe","beam_size":5,"best_of":5,"temperature":[0.0,0.2,0.4,0.6,0.8,1.0],"condition_on_previous_text":True,"hotwords_file":"","vad":{"enabled":self.vad.isChecked(),"parameters":{"threshold":0.5,"min_silence_duration_ms":2000,"speech_pad_ms":400}}},
-            "cuda":{"extra_dll_dirs":[]},"output":{"write_txt":self.txt.isChecked(),"write_srt":self.srt.isChecked(),"write_json":self.js.isChecked()}
+            "runtime":{"cuda_dll_dirs":[]},"cuda":{"extra_dll_dirs":[]},"output":{"write_txt":self.txt.isChecked(),"write_srt":self.srt.isChecked(),"write_json":self.js.isChecked()}
         }
+    def _windows_runtime_ready_or_install(self, config: dict[str, Any]) -> bool:
+        if os.name != "nt":
+            return True
+        if not nvidia_runtime.visual_cpp_runtime_available():
+            answer = QMessageBox.question(
+                self, APP_NAME, self.t("vc_missing"), QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes
+            )
+            if answer == QMessageBox.Yes:
+                QDesktopServices.openUrl(QUrl(nvidia_runtime.VC_REDIST_URL))
+            return False
+
+        report = engine.cuda_runtime_load_report(config)
+        if report["ok"]:
+            return True
+        if self.runtime_thread is not None and self.runtime_thread.isRunning():
+            return False
+
+        runtime_problems = list(report["missing"])
+        runtime_problems.extend(name + " (не загружается)" for name in report.get("load_errors", {}))
+        keys = nvidia_runtime.package_keys_for_missing(runtime_problems)
+        total_bytes = sum(nvidia_runtime.PACKAGES[key].size for key in keys)
+        total_gib = total_bytes / (1024 ** 3)
+        message = self.t("runtime_install") + f"\n\nЗагрузка: примерно {total_gib:.2f} ГиБ.\n\nПроблема: " + ", ".join(runtime_problems)
+        answer = QMessageBox.question(
+            self, self.t("runtime_missing_title"), message, QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes
+        )
+        if answer != QMessageBox.Yes:
+            return False
+
+        self._start_runtime_install(runtime_problems)
+        return False
+
+    def _start_runtime_install(self, missing: list[str]):
+        self.start_btn.setEnabled(False)
+        dialog = QProgressDialog("Подготовка NVIDIA runtime…", "Отмена", 0, 100, self)
+        dialog.setWindowTitle("Audiotext — NVIDIA runtime")
+        dialog.setWindowModality(Qt.WindowModal)
+        dialog.setAutoClose(False)
+        dialog.setAutoReset(False)
+        dialog.setMinimumDuration(0)
+        dialog.setValue(0)
+        self.runtime_dialog = dialog
+
+        self.runtime_thread = RuntimeInstallThread(
+            app_root() / "runtime" / "cuda",
+            data_root() / "cache" / "nvidia_runtime",
+            list(missing),
+        )
+        self.runtime_thread.progressValue.connect(dialog.setValue)
+        self.runtime_thread.progressText.connect(dialog.setLabelText)
+        dialog.canceled.connect(self.runtime_thread.request_cancel)
+        self.runtime_thread.completed.connect(self._runtime_install_done)
+        self.runtime_thread.failed.connect(self._runtime_install_failed)
+        self.runtime_thread.start()
+
+    def _runtime_install_done(self, _manifest: str):
+        if self.runtime_dialog:
+            self.runtime_dialog.setValue(100)
+            self.runtime_dialog.close()
+        self.start_btn.setEnabled(True)
+        logging.info("Managed NVIDIA runtime installed successfully")
+        QMessageBox.information(self, APP_NAME, self.t("runtime_ready"))
+        QTimer.singleShot(0, self.start_processing)
+
+    def _runtime_install_failed(self, details: str):
+        if self.runtime_dialog:
+            self.runtime_dialog.close()
+        self.start_btn.setEnabled(True)
+        short = details.strip().splitlines()[-1] if details.strip() else "Неизвестная ошибка"
+        QMessageBox.critical(
+            self, APP_NAME,
+            "Не удалось установить NVIDIA runtime.\n\n" + short +
+            f"\n\nПодробности записаны в:\n{latest_log_path() or (data_root() / 'logs')}"
+        )
+
     def start_processing(self):
         selected=[q for q in self.items if q.status in ("waiting","error")]
         if not selected:
             return
         if not (self.txt.isChecked() or self.srt.isChecked() or self.js.isChecked()):
             QMessageBox.warning(self, APP_NAME, self.t("select_output"))
+            return
+        config = self.build_config()
+        if not self._windows_runtime_ready_or_install(config):
             return
         self.settings.setValue("workers",self.workers.value())
         self.settings.setValue("model_ref",selected_model_ref(self.model))
@@ -639,7 +864,7 @@ class MainWindow(QMainWindow):
         self.stop_btn.setEnabled(True)
         self.worker_thread=ProcessingThread(
             selected,
-            self.build_config(),
+            config,
             self.workers.value(),
             self.vad.isChecked(),
             {"txt":self.txt.isChecked(),"srt":self.srt.isChecked(),"json":self.js.isChecked()},
@@ -685,8 +910,9 @@ class MainWindow(QMainWindow):
 
     def mark_finished(self, i, ok, msg, out):
         self.items[i].status = "done" if ok else "error"
-        if ok:
-            self.items[i].progress = 100
+        # The task has finished even when it failed; the table displays
+        # "Ошибка" instead of a misleading percentage for failed rows.
+        self.items[i].progress = 100
         self.items[i].message = msg
         self.refresh_table()
         self._refresh_overall_progress()
@@ -703,11 +929,33 @@ class MainWindow(QMainWindow):
         self._completed_in_run = d
         self.status_label.setText(f"{d}/{t}")
         self._refresh_overall_progress()
-    def show_fatal(self,text): QMessageBox.critical(self,APP_NAME,text)
+    def show_fatal(self, text):
+        logging.error("Fatal processing error:\n%s", text)
+        QMessageBox.critical(self, APP_NAME, text + f"\n\nЛог: {latest_log_path() or ''}")
+
     def run_finished(self):
-        prevent_sleep(False); self.start_btn.setEnabled(True); self.stop_btn.setEnabled(False); self.tray.showMessage(APP_NAME,self.t("finished"),QSystemTrayIcon.Information,5000); self.save_queue()
+        prevent_sleep(False)
+        self.start_btn.setEnabled(True)
+        self.stop_btn.setEnabled(False)
+        self.save_queue()
+        errors = [self.items[i] for i in getattr(self, "_run_indices", []) if 0 <= i < len(self.items) and self.items[i].status == "error"]
+        if errors:
+            first = errors[0].message or "Подробности не записаны"
+            QMessageBox.warning(
+                self, APP_NAME,
+                f"{self.t('errors_done')}: {len(errors)}.\n\nПервая ошибка:\n{first}\n\n"
+                f"Дважды щёлкните по строке с ошибкой для подробностей.\nЛог: {latest_log_path() or ''}"
+            )
+            self.tray.showMessage(APP_NAME, self.t("errors_done"), QSystemTrayIcon.Warning, 5000)
+        else:
+            self.tray.showMessage(APP_NAME,self.t("finished"),QSystemTrayIcon.Information,5000)
+
     def preview_row(self,row,col):
-        if 0<=row<len(self.items): PreviewDialog(self.items[row].output_base,self).exec()
+        if 0 <= row < len(self.items):
+            if self.items[row].status == "error":
+                ErrorDetailsDialog(self.items[row], self).exec()
+            else:
+                PreviewDialog(self.items[row].output_base,self).exec()
     def open_settings(self):
         d=SettingsDialog(self.settings,self)
         if d.exec(): self.lang=self.settings.value("ui_language","ru"); populate_model_combo(self.model, str(self.settings.value("model_ref", DEFAULT_MODEL_REF))); self.retranslate()
@@ -733,6 +981,16 @@ class MainWindow(QMainWindow):
 
 
 def main():
+    setup_gui_logging()
+
+    def exception_hook(exc_type, exc_value, exc_tb):
+        logging.critical("Unhandled GUI exception", exc_info=(exc_type, exc_value, exc_tb))
+        try:
+            QMessageBox.critical(None, APP_NAME, f"{exc_type.__name__}: {exc_value}\n\nЛог: {latest_log_path() or ''}")
+        except Exception:
+            pass
+
+    sys.excepthook = exception_hook
     QApplication.setOrganizationName(ORG_NAME); QApplication.setApplicationName(APP_NAME); QApplication.setApplicationVersion(__version__)
     app=QApplication(sys.argv); app.setQuitOnLastWindowClosed(False); icon=QIcon(str(resource_path("Audiotext.ico"))); app.setWindowIcon(icon)
     w=MainWindow(); w.show(); sys.exit(app.exec())

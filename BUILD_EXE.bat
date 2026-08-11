@@ -6,7 +6,7 @@ set "NO_PAUSE=0"
 if /I "%~1"=="--no-pause" set "NO_PAUSE=1"
 
 echo =============================================================
-echo Audiotext - Windows portable EXE build
+echo Audiotext 1.1.1 - Windows portable EXE build
 echo =============================================================
 
 set "BOOTSTRAP_PY="
@@ -53,6 +53,17 @@ rmdir /s /q dist 2>nul
 echo Building Audiotext...
 ".buildenv\Scripts\python.exe" -m PyInstaller Audiotext.spec --clean --noconfirm
 if errorlevel 1 goto :error
+
+rem Create the portable writable layout and include an optional pre-fetched
+rem managed runtime if the developer prepared one locally.
+if not exist "dist\Audiotext\models" mkdir "dist\Audiotext\models"
+if not exist "dist\Audiotext\data" mkdir "dist\Audiotext\data"
+if not exist "dist\Audiotext\runtime\cuda" mkdir "dist\Audiotext\runtime\cuda"
+if not exist "dist\Audiotext\runtime\licenses" mkdir "dist\Audiotext\runtime\licenses"
+if exist "runtime\cuda\*" xcopy /E /I /Y "runtime\cuda\*" "dist\Audiotext\runtime\cuda\" >nul
+if exist "runtime\licenses\*" xcopy /E /I /Y "runtime\licenses\*" "dist\Audiotext\runtime\licenses\" >nul
+copy /Y "LICENSE" "dist\Audiotext\LICENSE.txt" >nul
+copy /Y "THIRD_PARTY_NOTICES.md" "dist\Audiotext\THIRD_PARTY_NOTICES.md" >nul
 
 echo.
 echo =============================================================

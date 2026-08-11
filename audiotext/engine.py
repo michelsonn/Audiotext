@@ -24,10 +24,27 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Optional, Sequence
 
 APP_NAME = "Audiotext"
-APP_VERSION = "1.1.0"
-APP_DIR = Path(__file__).resolve().parent
-DEFAULT_CONFIG_PATH = APP_DIR / "config.json"
-USER_CONFIG_PATH = APP_DIR / "config.user.json"
+APP_VERSION = "1.1.1"
+PACKAGE_DIR = Path(__file__).resolve().parent
+
+
+def application_root() -> Path:
+    """Return the directory users perceive as the Audiotext application root."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return PACKAGE_DIR.parent
+
+
+APP_DIR = application_root()
+DEFAULT_CONFIG_PATH = PACKAGE_DIR / "config.json"
+USER_CONFIG_PATH = PACKAGE_DIR / "config.user.json"
+
+CUDA_REQUIRED_DLLS = (
+    "cublas64_12.dll",
+    "cublasLt64_12.dll",
+    "cudnn64_9.dll",
+)
+
 
 SUPPORTED_AUDIO_EXTENSIONS = {
     ".wav",
@@ -758,14 +775,16 @@ def scan_for_model(root: Path, model_hint: str) -> list[Path]:
 def resolve_model(config: dict[str, Any]) -> tuple[str, str]:
     model_cfg = config.get("model", {})
     name = str(model_cfg.get("name", "large-v3-turbo"))
-    custom_path = str(model_cfg.get("custom_path", "")).strip()
+    # GUI historically wrote local_path while the engine expected custom_path.
+    # Accept both keys for backward compatibility.
+    custom_path = str(model_cfg.get("local_path") or model_cfg.get("custom_path") or "").strip()
     source = str(model_cfg.get("source", "auto")).casefold()
 
     if custom_path:
         path = Path(os.path.expandvars(os.path.expanduser(custom_path))).resolve()
         if not is_model_directory(path):
             raise FileNotFoundError(
-                f"Папка custom_path не похожа на модель CTranslate2: {path}"
+                f"Локальная папка не похожа на модель CTranslate2: {path}"
             )
         return str(path), "custom"
 
@@ -775,7 +794,8 @@ def resolve_model(config: dict[str, Any]) -> tuple[str, str]:
             candidates.extend(scan_for_model(root, name))
 
     if source in {"auto", "local"}:
-        local_root = APP_DIR / str(model_cfg.get("download_root", "models"))
+        raw_root = Path(os.path.expandvars(os.path.expanduser(str(model_cfg.get("download_root", "models")))))
+        local_root = raw_root if raw_root.is_absolute() else APP_DIR / raw_root
         candidates.extend(scan_for_model(local_root, name))
 
     if candidates:
@@ -796,17 +816,31 @@ def resolve_model(config: dict[str, Any]) -> tuple[str, str]:
 
 
 def candidate_cuda_dirs(config: dict[str, Any]) -> list[Path]:
+    """Return CUDA DLL search directories in deterministic priority order."""
     dirs: list[Path] = []
-    for raw in config.get("runtime", {}).get("cuda_dll_dirs", []):
-        expanded = os.path.expandvars(os.path.expanduser(str(raw)))
-        dirs.append(Path(expanded))
 
+    # 1) Audiotext-managed runtime. This is the reliable path for the installer
+    # and portable release and must win over unrelated system installations.
     dirs.append(APP_DIR / "runtime" / "cuda")
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        dirs.append(Path(meipass) / "runtime" / "cuda")
 
+    # 2) Explicit configuration. Accept both the new and legacy layouts.
+    configured = list(config.get("runtime", {}).get("cuda_dll_dirs", []) or [])
+    configured.extend(config.get("cuda", {}).get("extra_dll_dirs", []) or [])
+    for raw in configured:
+        expanded = os.path.expandvars(os.path.expanduser(str(raw)))
+        if expanded:
+            dirs.append(Path(expanded))
+
+    # 3) Standard CUDA Toolkit installation.
     cuda_path = os.environ.get("CUDA_PATH")
     if cuda_path:
         dirs.append(Path(cuda_path) / "bin")
 
+    # 4) Buzz can provide a compatible runtime on machines where it is present,
+    # but Audiotext no longer depends on Buzz.
     local = os.environ.get("LOCALAPPDATA")
     program_files = os.environ.get("PROGRAMFILES")
     program_files_x86 = os.environ.get("PROGRAMFILES(X86)")
@@ -818,12 +852,11 @@ def candidate_cuda_dirs(config: dict[str, Any]) -> list[Path]:
     if program_files_x86:
         roots.append(Path(program_files_x86) / "Buzz")
 
-    dll_patterns = ("cublas64_12.dll", "cudnn64_9.dll", "cublasLt64_12.dll")
     for root in roots:
         if not root.exists():
             continue
         found_dirs: set[Path] = set()
-        for pattern in dll_patterns:
+        for pattern in ("cublas64_12.dll", "cudnn64_9.dll", "cublasLt64_12.dll"):
             try:
                 for dll in root.rglob(pattern):
                     found_dirs.add(dll.parent)
@@ -831,8 +864,8 @@ def candidate_cuda_dirs(config: dict[str, Any]) -> list[Path]:
                 continue
         dirs.extend(sorted(found_dirs))
 
-    path_dirs = [Path(p) for p in os.environ.get("PATH", "").split(os.pathsep) if p]
-    dirs.extend(path_dirs)
+    # 5) Existing PATH is last, so a managed pinned runtime is preferred.
+    dirs.extend(Path(p) for p in os.environ.get("PATH", "").split(os.pathsep) if p)
 
     unique: list[Path] = []
     seen: set[str] = set()
@@ -842,10 +875,30 @@ def candidate_cuda_dirs(config: dict[str, Any]) -> list[Path]:
         except OSError:
             resolved = directory
         key = str(resolved).casefold()
-        if key not in seen and directory.exists():
+        if key not in seen and directory.exists() and directory.is_dir():
             seen.add(key)
             unique.append(directory)
     return unique
+
+
+def cuda_runtime_report(config: dict[str, Any]) -> dict[str, Any]:
+    """Describe the CUDA/cuDNN DLLs visible to Audiotext without loading them."""
+    dirs = candidate_cuda_dirs(config)
+    found: dict[str, str] = {}
+    for dll_name in CUDA_REQUIRED_DLLS:
+        for directory in dirs:
+            candidate = directory / dll_name
+            if candidate.is_file():
+                found[dll_name] = str(candidate)
+                break
+    missing = [name for name in CUDA_REQUIRED_DLLS if name not in found]
+    return {
+        "ok": not missing,
+        "directories": [str(p) for p in dirs],
+        "found": found,
+        "missing": missing,
+        "managed_runtime": str(APP_DIR / "runtime" / "cuda"),
+    }
 
 
 def configure_cuda_dll_search(config: dict[str, Any]) -> list[Path]:
@@ -862,8 +915,36 @@ def configure_cuda_dll_search(config: dict[str, Any]) -> list[Path]:
     if configured:
         current = os.environ.get("PATH", "")
         prefix = os.pathsep.join(str(path) for path in configured)
-        os.environ["PATH"] = prefix + os.pathsep + current
+        os.environ["PATH"] = prefix + (os.pathsep + current if current else "")
     return configured
+
+
+def cuda_runtime_load_report(config: dict[str, Any]) -> dict[str, Any]:
+    """Check that required CUDA DLLs are not only present but loadable.
+
+    CTranslate2 reports both a missing DLL and a DLL whose dependencies cannot be
+    loaded with the same kind of runtime error.  Presence-only checks therefore
+    are not sufficient on Windows.
+    """
+    report = cuda_runtime_report(config)
+    report["load_errors"] = {}
+    if os.name != "nt":
+        return report
+    if report["missing"]:
+        report["ok"] = False
+        return report
+
+    configure_cuda_dll_search(config)
+    load_errors: dict[str, str] = {}
+    for dll_name in CUDA_REQUIRED_DLLS:
+        try:
+            handle = ctypes.WinDLL(dll_name)
+            _DLL_HANDLES.append(handle)
+        except OSError as exc:
+            load_errors[dll_name] = str(exc)
+    report["load_errors"] = load_errors
+    report["ok"] = not report["missing"] and not load_errors
+    return report
 
 
 class ModelRuntime:
@@ -884,6 +965,22 @@ class ModelRuntime:
                 return
             configured_dirs = configure_cuda_dll_search(self.config)
             logging.info("CUDA DLL search paths added: %d", len(configured_dirs))
+            model_cfg = self.config.get("model", {})
+            if os.name == "nt" and str(model_cfg.get("device", "cuda")).casefold() == "cuda":
+                report = cuda_runtime_load_report(self.config)
+                if not report["ok"]:
+                    details: list[str] = []
+                    if report["missing"]:
+                        details.append("не найдены: " + ", ".join(report["missing"]))
+                    if report.get("load_errors"):
+                        details.append(
+                            "не загружаются: "
+                            + "; ".join(f"{name}: {error}" for name, error in report["load_errors"].items())
+                        )
+                    raise RuntimeError(
+                        "Проблема с NVIDIA CUDA/cuDNN (" + "; ".join(details) + "). "
+                        "Audiotext может скачать совместимый runtime автоматически."
+                    )
             try:
                 from faster_whisper import WhisperModel
             except ImportError as exc:
@@ -894,8 +991,8 @@ class ModelRuntime:
             model_ref, origin = resolve_model(self.config)
             self.model_reference = model_ref
             self.model_origin = origin
-            model_cfg = self.config.get("model", {})
-            download_root = APP_DIR / str(model_cfg.get("download_root", "models"))
+            raw_download_root = Path(os.path.expandvars(os.path.expanduser(str(model_cfg.get("download_root", "models")))))
+            download_root = raw_download_root if raw_download_root.is_absolute() else APP_DIR / raw_download_root
             download_root.mkdir(parents=True, exist_ok=True)
             safe_print(f"\nЗагрузка модели: {model_ref}")
             safe_print(f"Источник модели: {origin}")

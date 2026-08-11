@@ -23,7 +23,10 @@
 - реальный прогресс по каждому файлу на основе обработанной временной шкалы аудио;
 - русский и английский интерфейс;
 - portable-хранение моделей и настроек рядом с программой;
-- загрузка рекомендованных моделей из интерфейса.
+- загрузка рекомендованных моделей из интерфейса;
+- автоматическая проверка CUDA 12 / cuDNN 9 и загрузка закреплённого официального NVIDIA runtime при необходимости;
+- постоянные логи ошибок в `data\logs`;
+- подробная диагностика CUDA DLL и двойной клик по ошибочной строке для просмотра причины.
 
 ## Рекомендуемая модель
 
@@ -41,7 +44,8 @@ mobiuslabsgmbh/faster-whisper-large-v3-turbo
 - современный Python 3 для запуска исходников;
 - NVIDIA GPU с совместимыми CUDA-драйверами;
 - достаточно свободного места для моделей и результатов;
-- интернет при первой загрузке выбранной модели.
+- интернет при первой загрузке выбранной модели;
+- при отсутствии локальных CUDA/cuDNN DLL — интернет для однократной загрузки NVIDIA runtime (около 1.16 ГиБ).
 
 Audiotext в текущем виде не ориентирован на CPU-only, AMD GPU или macOS/Linux.
 
@@ -84,10 +88,30 @@ BUILD_RELEASE.bat
 Скрипт сначала соберёт приложение, затем создаст:
 
 ```text
-release\Audiotext_Setup_1.1.0.exe
+release\Audiotext_Setup_1.1.1.exe
 ```
 
 Установщик ставит Audiotext в пользовательскую папку `%LOCALAPPDATA%\Programs\Audiotext`, поэтому приложение может сохранять модели и настройки без прав администратора.
+
+## NVIDIA CUDA/cuDNN без зависимости от Buzz
+
+Перед GPU-транскрибацией Audiotext проверяет наличие совместимых библиотек CUDA 12 / cuDNN 9. Если полного набора нет, программа предлагает скачать закреплённые официальные NVIDIA redistributables, проверяет их SHA-256 и устанавливает в `runtime\cuda` рядом с приложением. Полный CUDA Toolkit для этого не нужен.
+
+Для offline-сборки разработчик может заранее выполнить:
+
+```bat
+tools\FETCH_NVIDIA_RUNTIME.bat
+```
+
+После этого `BUILD_EXE.bat` включит подготовленный runtime в portable-папку.
+
+## Логи и диагностика
+
+Audiotext создаёт лог каждого запуска в `data\logs`. При ошибке краткая причина сохраняется в очереди и показывается в интерфейсе; двойной клик по строке с ошибкой открывает подробности и путь к логу. В разделе «Настройки → Диагностика» отображаются найденные CUDA DLL и их фактические пути.
+
+## SmartScreen и подпись
+
+Сборка поддерживает Authenticode через `SIGN_FILE.bat`. Если переменная `AUDIOTEXT_SIGN_CERT_SHA1` не задана, релиз будет создан неподписанным; такой установщик может вызывать предупреждение Windows SmartScreen. Подробности: [`docs/CODE_SIGNING.md`](docs/CODE_SIGNING.md).
 
 ## Portable-структура
 
@@ -100,6 +124,9 @@ Audiotext\
   data\
     settings.ini
     queue.json
+    logs\
+  runtime\
+    cuda\
 ```
 
 Эти каталоги исключены из Git через `.gitignore`.
@@ -111,10 +138,10 @@ Audiotext\
 3. Упакуйте целиком `dist\Audiotext` в файл вида:
 
 ```text
-Audiotext-1.1.0-windows-x64.zip
+Audiotext-1.1.1-windows-x64.zip
 ```
 
-4. Создайте GitHub Release с тегом `v1.1.0` и приложите ZIP и `Audiotext_Setup_1.1.0.exe`.
+4. Создайте GitHub Release с тегом `v1.1.1` и приложите ZIP и `Audiotext_Setup_1.1.1.exe`.
 5. Не добавляйте модели, `.venv`, `.buildenv`, `build`, `dist` и пользовательские настройки в сам репозиторий.
 
 Подробная последовательность: [`docs/GITHUB_PUBLISHING.md`](docs/GITHUB_PUBLISHING.md).
@@ -126,6 +153,8 @@ Audiotext-1.1.0-windows-x64.zip
 - [`docs/DEVELOPMENT_HISTORY.md`](docs/DEVELOPMENT_HISTORY.md) — история разработки;
 - [`docs/CONTINUATION_GUIDE.md`](docs/CONTINUATION_GUIDE.md) — продолжение проекта;
 - [`docs/INSTALLER.md`](docs/INSTALLER.md) — сборка и устройство установщика;
+- [`docs/NVIDIA_RUNTIME.md`](docs/NVIDIA_RUNTIME.md) — автоматический CUDA/cuDNN runtime;
+- [`docs/CODE_SIGNING.md`](docs/CODE_SIGNING.md) — Authenticode и SmartScreen;
 - [`CHANGELOG.md`](CHANGELOG.md) — изменения по версиям;
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — участие в разработке;
 - [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) — сторонние компоненты.
@@ -143,6 +172,8 @@ Copyright © 2026 Mikhail Zuev
 ---
 
 ## English
+
+Version 1.1.1 adds a self-managed pinned NVIDIA CUDA/cuDNN runtime bootstrap, persistent logs, loadability diagnostics, and optional Authenticode signing support for Windows releases. An unsigned build may still trigger Windows SmartScreen.
 
 Audiotext is a free, open-source, multi-worker Windows audio transcription application powered by Faster Whisper and designed for local NVIDIA CUDA processing.
 

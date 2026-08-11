@@ -5,7 +5,10 @@ include THIRD_PARTY_NOTICES.md
 include BUILD_EXE.bat
 include BUILD_INSTALLER.bat
 include BUILD_RELEASE.bat
+include SIGN_FILE.bat
 include RUN_DEV.bat
 recursive-include resources *
 recursive-include docs *.md
 recursive-include installer *.iss
+recursive-include tools *.py *.bat
+recursive-include runtime *.txt

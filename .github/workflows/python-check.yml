@@ -13,6 +13,6 @@ jobs:
         with:
           python-version: "3.12"
       - name: Compile Python sources
-        run: python -m compileall -q audiotext main.pyw tests
+        run: python -m compileall -q audiotext main.pyw tests tools
       - name: Run dependency-free tests
         run: python -m unittest discover -s tests -v

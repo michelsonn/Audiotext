@@ -34,3 +34,9 @@ desktop.ini
 Audiotext-*-windows-x64.zip
 release/
 Audiotext_Setup_*.exe
+
+# Managed NVIDIA runtime downloaded by Audiotext or developer tools
+runtime/cuda/*.dll
+runtime/cuda/runtime-manifest.json
+runtime/licenses/NVIDIA_*_LICENSE.txt
+.runtime-cache/

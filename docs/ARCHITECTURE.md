@@ -1,13 +1,36 @@
-# Архитектура Audiotext
+# Архитектура Audiotext 1.1.1
 
-- `audiotext/app.py` — GUI, очередь, настройки, модель, трей и диагностика.
-- `audiotext/engine.py` — проверенный движок Faster Whisper v1.0.5: транскрибация, VAD, атомарная запись TXT/SRT/JSON.
-- `%LOCALAPPDATA%\Audiotext\queue.json` — незавершённая очередь.
-- `%LOCALAPPDATA%\Audiotext\models` — модели.
-- QSettings — последние папки, модель, язык, VAD и число воркеров.
+- `audiotext/app.py` — GUI, очередь, настройки, прогресс, диагностика, отображение ошибок и запуск runtime-bootstrap.
+- `audiotext/engine.py` — движок Faster Whisper: модель, CUDA search path, транскрибация, VAD, атомарная запись TXT/SRT/JSON.
+- `audiotext/nvidia_runtime.py` — загрузка, SHA-256-проверка и установка закреплённых официальных NVIDIA cuBLAS/cuDNN redistributables.
+- `data/settings.ini` — portable-настройки.
+- `data/queue.json` — очередь и последнее сообщение об ошибке.
+- `data/logs/*.log` — полные логи GUI и worker traceback.
+- `models/` — скачанные модели.
+- `runtime/cuda/` — управляемые Audiotext CUDA/cuDNN DLL.
+- `runtime/licenses/` — лицензии, извлечённые из NVIDIA runtime archives.
 
-EXE собирается в режиме `onedir`, потому что зависимости CUDA/Qt/AV надёжнее распространять папкой, чем одним гигантским самораспаковывающимся EXE.
+Все portable-каталоги располагаются рядом с `Audiotext.exe`. В установленной версии это `%LOCALAPPDATA%\Programs\Audiotext`.
+
+EXE собирается в режиме `onedir`: Qt, AV, Faster Whisper и CTranslate2 надёжнее распространять как каталог приложения, а не как один самораспаковывающийся файл.
+
+## Поиск CUDA DLL
+
+Приоритет поиска:
+
+1. `runtime\cuda` Audiotext;
+2. runtime внутри frozen bundle, если он присутствует;
+3. явно заданные каталоги конфигурации;
+4. `CUDA_PATH\bin`;
+5. совместимые DLL внутри Buzz;
+6. системный `PATH`.
+
+Buzz теперь является только возможным источником уже имеющихся DLL и модели, а не обязательной зависимостью.
 
 ## Прогресс обработки
 
-`ModelRuntime.transcribe()` принимает необязательный callback. По мере выдачи сегментов Faster Whisper рассчитывается доля временной шкалы аудио, уже достигнутая последним сегментом. `ProcessingThread` передаёт обновления в GUI через Qt-сигнал, не обращаясь к виджетам из рабочего потока.
+`ModelRuntime.transcribe()` получает сегменты Faster Whisper как generator. После каждого сегмента его конечный таймкод сравнивается с длительностью исходного аудио. Так GUI обновляет фактический прогресс по временной шкале, а последние проценты резервируются под формирование и запись выходных файлов.
+
+## Ошибки
+
+Worker исключения пишутся через `logging.exception()` в `data\logs`. Краткое сообщение сохраняется в `queue.json`, показывается в tooltip строки, итоговом окне и отдельном диалоге по двойному клику на строке с ошибкой.
