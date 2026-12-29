@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Optional, Sequence
 
 APP_NAME = "Audiotext"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 PACKAGE_DIR = Path(__file__).resolve().parent
 
 
@@ -68,11 +68,12 @@ SUPPORTED_AUDIO_EXTENSIONS = {
 BATCH_RE = re.compile(r"^batch[_ -]?(\d+)$", re.IGNORECASE)
 SRT_BLOCK_RE = re.compile(
     r"(?ms)^\s*(\d+)\s*\r?\n"
-    r"(\d{2}:\d{2}:\d{2},\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2},\d{3})\s*\r?\n"
+    r"(\d{2,}:\d{2}:\d{2},\d{3})\s*-->\s*(\d{2,}:\d{2}:\d{2},\d{3})\s*\r?\n"
     r"(.*?)(?=\r?\n\s*\r?\n|\Z)"
 )
 
-_DLL_HANDLES: list[Any] = []
+_DLL_DIRS: dict[Path, Any] = {}
+_DLL_LIBRARIES: dict[Path, Any] = {}
 _PRINT_LOCK = threading.Lock()
 
 
@@ -133,6 +134,7 @@ class Task:
     channel: Optional[str]
     verified_json: Optional[tuple[list[SegmentData], dict[str, Any]]] = None
     word_times: bool = False
+    expected_files: dict[Path, tuple[int, int, int] | None] = field(default_factory=dict)
 
 
 @dataclass
@@ -463,7 +465,7 @@ def segments_from_json(path: Path) -> tuple[list[SegmentData], dict[str, Any]]:
 
 def atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = path.with_name(f".{path.name}.tmp-{uuid.uuid4().hex}")
+    temp_path = path.with_name(f".tmp-{uuid.uuid4().hex}")
     try:
         with temp_path.open("wb") as fh:
             fh.write(data)
@@ -505,13 +507,37 @@ def is_valid_txt(path: Path, allow_empty: bool = False) -> bool:
         return False
 
 
+_STAMP = r"\d{2,}:[0-5]\d:[0-5]\d"
+_WORD_LINE = re.compile(rf"\[({_STAMP}\.\d{{3}}) --> ({_STAMP}\.\d{{3}})\]\s+\S.*")
+_SRT_BLOCK = re.compile(rf"\d+\s*\n({_STAMP},\d{{3}})\s*-->\s*({_STAMP},\d{{3}})\s*\n(.+)", re.S)
+
+
+def is_valid_word_txt(path: Path, allow_empty: bool = False) -> bool:
+    try:
+        with path.open(encoding="utf-8-sig") as stream:
+            count = 0
+            for line in stream:
+                match = _WORD_LINE.fullmatch(line.rstrip())
+                if not match or parse_srt_timestamp(match[1].replace(".", ",")) > parse_srt_timestamp(match[2].replace(".", ",")):
+                    return False
+                count += 1
+            return bool(count) or allow_empty
+    except (OSError, ValueError):
+        return False
+
+
 def is_valid_srt(path: Path, allow_empty: bool = False) -> bool:
     if not path.exists() or not path.is_file():
         return False
     if path.stat().st_size == 0:
         return allow_empty
     try:
-        return bool(parse_srt(path))
+        text = path.read_text(encoding="utf-8-sig").strip()
+        for block in re.split(r"\n[ \t]*\n+", text):
+            match = _SRT_BLOCK.fullmatch(block)
+            if not match or not match[3].strip() or parse_srt_timestamp(match[1]) > parse_srt_timestamp(match[2]):
+                return False
+        return True
     except (OSError, ValueError):
         return False
 
@@ -614,7 +640,7 @@ def verified_export(path: Path, source: Path, stat: os.stat_result, force: bool)
             return None
         raise ValueError(f"Некорректный {path.name}. Для замены включите перезапись: {exc}") from exc
     original = payload.get("source")
-    if isinstance(original, dict) and original.get("path"):
+    if isinstance(original, dict) and isinstance(original.get("path"), str) and original["path"]:
         same_file = Path(original["path"]).resolve() == source.resolve()
         fresh = (original.get("size_bytes") == stat.st_size
                  and original.get("mtime_ns") == stat.st_mtime_ns)
@@ -630,11 +656,23 @@ def verified_export(path: Path, source: Path, stat: os.stat_result, force: bool)
     return None
 
 
+def file_state(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return None
+    return st.st_ino, st.st_size, st.st_mtime_ns
+
+
 def plan_outputs(source: Path, base: Path, outputs: dict[str, bool], force: bool,
                  word_times: bool = False) -> Task | TaskResult:
     stat = source.stat()
     suffixes = WORD_SUFFIXES if word_times else PLAIN_SUFFIXES
     txt, srt, js = (output_path(base, ext) for ext in suffixes)
+    expected = {source: (stat.st_ino, stat.st_size, stat.st_mtime_ns)}
+    for key, path in (("txt", txt), ("srt", srt), ("json", js)):
+        if outputs[key]:
+            expected[path] = file_state(path)
     cached = verified_export(js, source, stat, force) if js.exists() else None
     if cached and word_times and cached[1].get("schema_version") != 2:
         raise ValueError(f"В {js.name} нет пословных меток. Включите перезапись для обновления JSON.")
@@ -651,13 +689,24 @@ def plan_outputs(source: Path, base: Path, outputs: dict[str, bool], force: bool
             if candidate and candidate[1].get("schema_version") == 2:
                 cached = candidate
     silence = bool(cached and not cached[0])
+
+    def needs_output(path, validator):
+        if force or not path.exists():
+            return True
+        if validator(path, silence):
+            return False
+        if not path.is_file() or path.stat().st_size:
+            raise ValueError(f"Не удалось проверить {path.name}. Для замены включите перезапись.")
+        return True
+
     task = Task(source, base, txt, srt, js,
-                outputs["txt"] and (force or not is_valid_txt(txt, silence)),
-                outputs["srt"] and (force or not is_valid_srt(srt, silence)),
+                outputs["txt"] and needs_output(txt, is_valid_word_txt if word_times else is_valid_txt),
+                outputs["srt"] and needs_output(srt, is_valid_srt),
                 needs_json, "regenerate_from_json" if cached else "transcribe",
                 source.name, None, None, cached, word_times)
     if not (task.needs_txt or task.needs_srt or task.needs_json):
         return TaskResult(source, base, "success", "skip", 0.0, "Already complete")
+    task.expected_files = expected
     return task
 
 
@@ -750,15 +799,15 @@ def scan_sources(options: RunOptions, config: dict[str, Any]) -> list[Path]:
     return sorted(sources, key=natural_sort_key)
 
 
-def find_collisions(tasks: Sequence[Task]) -> dict[str, list[Task]]:
+def find_collisions(tasks: Sequence[Task], *, text_outputs: bool = True) -> dict[str, list[Task]]:
     by_base: dict[str, list[Task]] = {}
     for task in tasks:
-        key = str(task.output_base.resolve()).casefold()
+        key = str(task.output_base.parent.resolve() / (task.output_base.name + ".txt")).casefold()[:-4]
         by_base.setdefault(key, []).append(task)
     # call.words.wav in normal mode and call.wav in word mode share TXT/SRT paths.
     conflicts = {key: group for key, group in by_base.items() if len(group) > 1}
     for key, group in by_base.items():
-        if key + ".words" in by_base:
+        if text_outputs and key + ".words" in by_base:
             conflicts[key] = group + by_base[key + ".words"]
     return conflicts
 
@@ -830,6 +879,9 @@ def write_requested_outputs(
     segments: Sequence[SegmentData],
     payload: dict[str, Any],
 ) -> None:
+    for path, expected in task.expected_files.items():
+        if file_state(path) != expected:
+            raise ValueError(f"Файл изменился во время обработки: {path}. Проверьте его и повторите задание.")
     cues = segments
     if task.word_times and (task.needs_txt or task.needs_srt):
         cues = []
@@ -880,12 +932,19 @@ def scan_for_model(root: Path, model_hint: str) -> list[Path]:
     if not root.exists():
         return []
     candidates: list[Path] = []
-    hint = model_hint.casefold().replace("_", "-")
+    hint = model_hint.casefold()
+    repo = hint if "/" in hint else f"systran/faster-whisper-{hint}"
+    folder = repo.replace("/", "--")
+    names = {folder, "models--" + folder}
+    if "/" not in hint:
+        names.update((hint, "faster-whisper-" + hint))
     try:
         for model_file in root.rglob("model.bin"):
             parent = model_file.parent
-            normalized = str(parent).casefold().replace("_", "-")
-            if hint in normalized and is_model_directory(parent):
+            # Hub caches store the model under <repo>/snapshots/<revision>.
+            model_dir = parent.parent.parent if parent.parent.name == "snapshots" else parent
+            identifier = (model_dir.parent.name + "/" + model_dir.name).casefold()
+            if (model_dir.name.casefold() in names or identifier == repo) and is_model_directory(parent):
                 candidates.append(parent)
     except (OSError, PermissionError):
         pass
@@ -909,7 +968,7 @@ def resolve_model(config: dict[str, Any]) -> tuple[str, str]:
         return str(path), "custom"
 
     candidates: list[Path] = []
-    if source in {"auto", "buzz"}:
+    if source == "buzz" or (source == "auto" and model_cfg.get("search_buzz_cache", True)):
         for root in common_buzz_model_roots():
             candidates.extend(scan_for_model(root, name))
 
@@ -1027,15 +1086,16 @@ def configure_cuda_dll_search(config: dict[str, Any]) -> list[Path]:
     configured: list[Path] = []
     for directory in candidate_cuda_dirs(config):
         try:
-            handle = os.add_dll_directory(str(directory))
-            _DLL_HANDLES.append(handle)
+            directory = directory.resolve()
+            if directory not in _DLL_DIRS:
+                _DLL_DIRS[directory] = os.add_dll_directory(str(directory))
             configured.append(directory)
         except (OSError, AttributeError):
             continue
     if configured:
         current = os.environ.get("PATH", "")
-        prefix = os.pathsep.join(str(path) for path in configured)
-        os.environ["PATH"] = prefix + (os.pathsep + current if current else "")
+        remaining = [entry for entry in current.split(os.pathsep) if entry and Path(entry) not in configured]
+        os.environ["PATH"] = os.pathsep.join([str(p) for p in configured] + remaining)
     return configured
 
 
@@ -1058,8 +1118,9 @@ def cuda_runtime_load_report(config: dict[str, Any]) -> dict[str, Any]:
     load_errors: dict[str, str] = {}
     for dll_name in CUDA_REQUIRED_DLLS:
         try:
-            handle = ctypes.WinDLL(dll_name)
-            _DLL_HANDLES.append(handle)
+            path = Path(report["found"][dll_name]).resolve()
+            if path not in _DLL_LIBRARIES:
+                _DLL_LIBRARIES[path] = ctypes.WinDLL(str(path))
         except OSError as exc:
             load_errors[dll_name] = str(exc)
     report["load_errors"] = load_errors

@@ -138,7 +138,7 @@ def _download_with_resume(
     if status:
         status(f"Скачивание NVIDIA {package.key} {package.version}…")
 
-    headers = {"User-Agent": "Audiotext/1.3.0"}
+    headers = {"User-Agent": "Audiotext/1.3.1"}
     if existing:
         headers["Range"] = f"bytes={existing}-"
 
@@ -150,7 +150,7 @@ def _download_with_resume(
         if existing and exc.code in (400, 404, 416):
             part.unlink(missing_ok=True)
             existing = 0
-            request = urllib.request.Request(package.url, headers={"User-Agent": "Audiotext/1.3.0"})
+            request = urllib.request.Request(package.url, headers={"User-Agent": "Audiotext/1.3.1"})
             response = urllib.request.urlopen(request, timeout=60)
         else:
             raise

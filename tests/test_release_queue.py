@@ -266,6 +266,7 @@ class QueueTests(unittest.TestCase):
             w.settings.setValue("model_path", str(old / "models" / "local"))
             w.items = [app.QueueItem(old / "a.wav", old / "out" / "a", "done", 100, "", True)]
             w.items[0].source.touch()
+            engine.atomic_write_text(old / "out" / "a.words.txt", "ready")
             w.save_queue()
         old.rename(new)
         with patch.object(engine, "APP_DIR", new), patch.object(app, "app_root", return_value=new):
@@ -313,3 +314,156 @@ class QueueTests(unittest.TestCase):
         engine.write_json(separate.json_path, payload)
         with self.assertRaisesRegex(ValueError, "другому"):
             self.worker._task(row)
+
+
+
+    def test_restore_after_disconnect_and_missing_output(self):
+        w = self.window()
+        missing, ready, lost = self.rows
+        ready.status = lost.status = "done"
+        engine.atomic_write_text(engine.output_path(ready.output_base, ".txt"), "text")
+        w.items = self.rows
+        w.save_queue()
+        missing.source.unlink()
+        with patch.object(app.QMessageBox, "question", return_value=app.QMessageBox.Yes):
+            w.restore_state()
+            self.assertEqual([(q.source, q.status) for q in w.items], [
+                (missing.source, "error"), (ready.source, "done"), (lost.source, "waiting")])
+            self.assertIn(missing.source.name, w.items[0].message)
+            w.save_queue()
+            missing.source.touch()
+            w.restore_state()
+            self.assertEqual(w.items[0].source, missing.source)
+            self.assertIn(w.items[0], w._default_items())
+
+    def test_stop_during_preparation_never_starts_next_task(self):
+        plan = engine.plan_outputs
+        def prepare(*args):
+            task = plan(*args)
+            self.worker.request_soft_stop()
+            return task
+        with patch.object(engine, "plan_outputs", prepare), patch.object(engine, "process_task") as process:
+            self.worker.run()
+        process.assert_not_called()
+
+    def test_declined_retry_preserves_error(self):
+        w = self.window()
+        row = self.rows[0]
+        row.status, row.message, row.progress = "error", "previous failure", 100
+        w.items = [row]
+        w.refresh_table()
+        w.txt.setChecked(True)
+        with patch.object(w, "_windows_runtime_ready_or_install", return_value=False), patch.object(
+                app.QMessageBox, "warning") as warning:
+            w.retry_errors.click()
+            self.pump(w.start_btn.isEnabled)
+        self.assertEqual((row.status, row.message), ("error", "previous failure"))
+        warning.assert_not_called()
+
+    def test_runtime_recheck_failure_unblocks_worker(self):
+        w = self.window()
+        w.worker_thread = self.worker
+        with patch.object(app.QMessageBox, "critical"), patch.object(app.QMessageBox, "information") as info, patch.object(
+                engine, "cuda_runtime_load_report", side_effect=OSError("cannot load")):
+            w._runtime_install_done("")
+        self.assertTrue(self.worker.runtime_ready.is_set())
+        self.assertFalse(self.worker.runtime_allowed)
+        info.assert_not_called()
+
+    def test_bad_numeric_preferences_do_not_prevent_startup(self):
+        settings = app.QSettings(str(self.root / "settings.ini"), app.QSettings.IniFormat)
+        settings.setValue("workers", "oops")
+        settings.setValue("table_column_0", "oops")
+        settings.setValue("table_column_1", 210)
+        settings.sync()
+        w = self.window()
+        self.assertEqual(w.workers.value(), 2)
+        self.assertEqual(w.table.columnWidth(0), 360)
+        self.assertEqual(w.table.columnWidth(1), 210)
+
+    def test_saving_language_keeps_current_model(self):
+        w = self.window()
+        w.model.setCurrentIndex(w.model.findData("small"))
+        def save(dialog):
+            dialog.ui_lang.setCurrentIndex(1)
+            dialog.save()
+            return dialog.result()
+        with patch.object(app.SettingsDialog, "exec", save):
+            w.open_settings()
+        self.assertEqual(w.lang, "en")
+        self.assertEqual(w.build_config()["model"]["name"], "small")
+        dialog = app.SettingsDialog(w.settings, w)
+        self.assertEqual(dialog.tabs.tabText(2), "Diagnostics")
+
+    def test_log_of_restored_error_belongs_to_failed_run(self):
+        w = self.window()
+        w.items = self.rows[:1]
+        w.refresh_table()
+        w.txt.setChecked(True)
+        original = self.root / "logs" / "original.log"
+        original.parent.mkdir()
+        original.touch()
+        with patch.object(app, "CURRENT_LOG_PATH", original), patch.object(
+                w, "_windows_runtime_ready_or_install", return_value=True), patch.object(
+                engine, "process_task", return_value=engine.TaskResult(
+                    w.items[0].source, w.items[0].output_base, "error", "transcribe", 0, "test")), patch.object(
+                app.QMessageBox, "warning"):
+            w.start_processing()
+            self.pump(w.start_btn.isEnabled)
+        with patch.object(app.QMessageBox, "question", return_value=app.QMessageBox.Yes), patch.object(
+                app, "latest_log_path", return_value=self.root / "different.log"):
+            w.restore_state()
+            dialog = app.ErrorDetailsDialog(w.items[0], w)
+            self.assertIn(str(original), dialog.findChild(app.QPlainTextEdit).toPlainText())
+
+    def test_restore_unusual_stems_never_changes_destination(self):
+        w = self.window()
+        for name in ("..wav", "...wav", "call.client.wav"):
+            with self.subTest(name=name):
+                path = self.root / name
+                path.touch()
+                w.items = [app.QueueItem(path, path.with_suffix(""))]
+                w.save_queue()
+                with patch.object(app.QMessageBox, "question", return_value=app.QMessageBox.Yes):
+                    w.restore_state()
+                self.assertEqual(engine.output_path(w.items[0].output_base, ".txt"), path.with_suffix(".txt"))
+
+    def test_json_only_has_no_words_text_collision(self):
+        a = self.root / "x.wav"
+        b = self.root / "x.words.wav"
+        for p in (a, b):
+            p.touch()
+            task = engine.plan_outputs(p, p.with_suffix(""), {"txt": False, "srt": False, "json": True}, False)
+            engine.write_json(task.json_path, engine.build_json_payload(task, [], {}, "transcription"))
+        w = self.window()
+        w.enqueue_paths([a, b])
+        w.js.click()
+        with patch.object(app.QMessageBox, "warning") as warning:
+            w.start_processing()
+            self.pump(w.start_btn.isEnabled)
+            warning.assert_not_called()
+        self.assertEqual([q.status for q in w.items], ["done", "done"])
+
+    def test_english_dialog_labels_and_error_details(self):
+        w = self.window()
+        w.lang = "en"
+        dialog = app.SettingsDialog(w.settings, w)
+        self.assertEqual(dialog.download_btn.text(), "Download selected model")
+        error = app.ErrorDetailsDialog(self.rows[0], w)
+        self.assertIn("Error", error.windowTitle())
+        self.assertIn("File:", error.findChild(app.QPlainTextEdit).toPlainText())
+
+    def test_quit_waits_for_model_download(self):
+        w = self.window()
+        dialog = app.SettingsDialog(w.settings, w)
+        done = threading.Event()
+        with patch.object(app.ModelDownloadThread, "run", lambda _: done.wait(3)), patch.object(
+                app.QApplication, "quit") as quit_app:
+            dialog.download_model()
+            try:
+                w.quit_safely()
+                quit_app.assert_not_called()
+            finally:
+                done.set()
+                dialog.dl.wait(3000)
+            self.pump(lambda: quit_app.called)

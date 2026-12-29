@@ -1,5 +1,5 @@
 #define MyAppName "Audiotext"
-#define MyAppVersion "1.3.0"
+#define MyAppVersion "1.3.1"
 #define MyAppPublisher "Mikhail Zuev"
 #define MyAppExeName "Audiotext.exe"
 
@@ -39,7 +39,14 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "Создать ярлык на рабочем столе"; GroupDescription: "Дополнительные значки:"; Flags: unchecked
 
 [Files]
-Source: "..\dist\Audiotext\*"; DestDir: "{app}"; Excludes: "\data\*,\models\*"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\dist\Audiotext\Audiotext.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\Audiotext\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\Audiotext\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\Audiotext\_internal\*"; DestDir: "{app}\_internal"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\dist\Audiotext\runtime\cuda\*.dll"; DestDir: "{app}\runtime\cuda"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "..\dist\Audiotext\runtime\cuda\README.txt"; DestDir: "{app}\runtime\cuda"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "..\dist\Audiotext\runtime\cuda\runtime-manifest.json"; DestDir: "{app}\runtime\cuda"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "..\dist\Audiotext\runtime\licenses\*.txt"; DestDir: "{app}\runtime\licenses"; Flags: ignoreversion skipifsourcedoesntexist
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"

@@ -1,13 +1,27 @@
 @echo off
 setlocal EnableExtensions
-cd /d "%~dp0"
+cd /d "%~dp0" || exit /b 1
 
 set "NO_PAUSE=0"
 if /I "%~1"=="--no-pause" set "NO_PAUSE=1"
 
 echo =============================================================
-echo Audiotext 1.3.0 - Windows portable EXE build
+echo Audiotext 1.3.1 - Windows portable EXE build
 echo =============================================================
+
+rem PyInstaller replaces its onedir target. Never overwrite a used portable copy.
+for %%D in (data models) do (
+  for /f "delims=" %%F in ('dir /a /b "dist\Audiotext\%%D" 2^>nul') do (
+    echo ERROR: Move your portable copy out of dist\Audiotext before rebuilding.
+    goto :error
+  )
+)
+for /f "delims=" %%F in ('dir /a /b "dist\Audiotext" 2^>nul') do (
+  if /i not "%%F"=="_internal" if /i not "%%F"=="runtime" if /i not "%%F"=="data" if /i not "%%F"=="models" if /i not "%%F"=="Audiotext.exe" if /i not "%%F"=="LICENSE.txt" if /i not "%%F"=="THIRD_PARTY_NOTICES.md" (
+    echo ERROR: Unexpected files in dist\Audiotext. Move the previous copy before rebuilding.
+    goto :error
+  )
+)
 
 call PREPARE_PROJECT.bat
 if errorlevel 1 goto :error
@@ -48,25 +62,23 @@ if errorlevel 1 goto :error
 ".buildenv\Scripts\python.exe" -m pip install -r requirements-build.txt
 if errorlevel 1 goto :error
 
-echo Cleaning previous application build...
-rem Keep unrelated QA reports under build.
-rmdir /s /q "build\Audiotext" 2>nul
-rmdir /s /q dist 2>nul
-
 echo Building Audiotext...
 ".buildenv\Scripts\python.exe" -m PyInstaller Audiotext.spec --clean --noconfirm
 if errorlevel 1 goto :error
 
 rem Create the portable writable layout and include an optional pre-fetched
 rem managed runtime if the developer prepared one locally.
-if not exist "dist\Audiotext\models" mkdir "dist\Audiotext\models"
-if not exist "dist\Audiotext\data" mkdir "dist\Audiotext\data"
-if not exist "dist\Audiotext\runtime\cuda" mkdir "dist\Audiotext\runtime\cuda"
-if not exist "dist\Audiotext\runtime\licenses" mkdir "dist\Audiotext\runtime\licenses"
-if exist "runtime\cuda\*" xcopy /E /I /Y "runtime\cuda\*" "dist\Audiotext\runtime\cuda\" >nul
-if exist "runtime\licenses\*" xcopy /E /I /Y "runtime\licenses\*" "dist\Audiotext\runtime\licenses\" >nul
-copy /Y "LICENSE" "dist\Audiotext\LICENSE.txt" >nul
-copy /Y "THIRD_PARTY_NOTICES.md" "dist\Audiotext\THIRD_PARTY_NOTICES.md" >nul
+for %%D in (models data runtime\cuda runtime\licenses) do (
+  if not exist "dist\Audiotext\%%D" mkdir "dist\Audiotext\%%D" || goto :error
+)
+for %%D in (cuda licenses) do (
+  if exist "runtime\%%D\*" (
+    xcopy /E /I /Y "runtime\%%D\*" "dist\Audiotext\runtime\%%D\" >nul
+    if errorlevel 1 goto :error
+  )
+)
+copy /Y "LICENSE" "dist\Audiotext\LICENSE.txt" >nul || goto :error
+copy /Y "THIRD_PARTY_NOTICES.md" "dist\Audiotext\THIRD_PARTY_NOTICES.md" >nul || goto :error
 
 echo.
 echo =============================================================

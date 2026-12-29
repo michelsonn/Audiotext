@@ -4,11 +4,11 @@
 
 Он рассчитан на локальную обработку больших наборов файлов с NVIDIA GPU: файлы не отправляются в облако, а результаты сохраняются в TXT, SRT и JSON.
 
-## Скачать Audiotext 1.3.0 для Windows x64
+## Скачать Audiotext 1.3.1 для Windows x64
 
-- [Установщик EXE](https://github.com/michelsonn/Audiotext/releases/download/v1.3.0/Audiotext_Setup_1.3.0.exe)
-- [Переносимая версия ZIP](https://github.com/michelsonn/Audiotext/releases/download/v1.3.0/Audiotext-1.3.0-windows-x64.zip) — распакуйте всю папку и запустите Audiotext.exe.
-- [Описание версии и контрольные суммы SHA-256](https://github.com/michelsonn/Audiotext/releases/tag/v1.3.0)
+- [Установщик EXE](https://github.com/michelsonn/Audiotext/releases/download/v1.3.1/Audiotext_Setup_1.3.1.exe)
+- [Переносимая версия ZIP](https://github.com/michelsonn/Audiotext/releases/download/v1.3.1/Audiotext-1.3.1-windows-x64.zip) — распакуйте всю папку и запустите Audiotext.exe.
+- [Описание версии и контрольные суммы SHA-256](https://github.com/michelsonn/Audiotext/releases/tag/v1.3.1)
 
 Требуется видеокарта NVIDIA. При первом запуске распознавания понадобится интернет для загрузки модели и недостающих библиотек. Сборка без цифровой подписи, поэтому Windows может показать предупреждение.
 
@@ -34,7 +34,13 @@
 - постоянные логи ошибок в `data\logs`;
 - подробная диагностика CUDA DLL и двойной клик по ошибочной строке для просмотра причины.
 
-## Работа с очередью в 1.3.0
+## Обновление с предыдущей версии
+
+Дождитесь окончания обработки и полностью закройте Audiotext через значок в области уведомлений. Запустите установщик под той же учётной записью Windows и выберите прежнюю папку. Предварительное удаление не требуется. Установщик не заменяет папки `data` и `models`. Для переносимой версии распакуйте ZIP в отдельную папку.
+
+## Работа с очередью в 1.3.1
+
+Если диск с записью временно недоступен, задание останется в очереди. Подключите диск и нажмите «Повторить ошибки». Если Audiotext обнаружит изменения файлов во время обработки или не сможет проверить непустой TXT или SRT, проверьте содержимое файлов перед повтором. Сохраните нужные копии перед включением перезаписи.
 
 «Запустить» обрабатывает ожидающие файлы и ошибки. «Повторить выбранные» ограничивает запуск выделенными строками. Готовые выбранные форматы сохраняются, пока выключена перезапись. Для нового распознавания с заменой результата включите «Перезаписывать выбранные форматы». При обычном запуске с перезаписью в план включаются и завершённые записи.
 
@@ -116,7 +122,7 @@ BUILD_RELEASE.bat
 Скрипт сначала соберёт приложение, затем создаст:
 
 ```text
-release\Audiotext_Setup_1.3.0.exe
+release\Audiotext_Setup_1.3.1.exe
 ```
 
 Установщик ставит Audiotext в пользовательскую папку `%LOCALAPPDATA%\Programs\Audiotext`, поэтому приложение может сохранять модели и настройки без прав администратора.
@@ -166,10 +172,10 @@ Audiotext\
 3. Упакуйте целиком `dist\Audiotext` в файл вида:
 
 ```text
-Audiotext-1.3.0-windows-x64.zip
+Audiotext-1.3.1-windows-x64.zip
 ```
 
-4. Создайте GitHub Release с тегом `v1.3.0` и приложите ZIP и `Audiotext_Setup_1.3.0.exe`.
+4. Создайте GitHub Release с тегом `v1.3.1` и приложите ZIP и `Audiotext_Setup_1.3.1.exe`.
 5. Не добавляйте модели, `.venv`, `.buildenv`, `build`, `dist` и пользовательские настройки в сам репозиторий.
 
 Подробная последовательность: [`docs/GITHUB_PUBLISHING.md`](docs/GITHUB_PUBLISHING.md).
@@ -201,7 +207,7 @@ Copyright © 2026 Mikhail Zuev
 
 ## English
 
-Version 1.3.0 offers word-level timestamps independently for TXT, SRT and JSON, plus relocation support for project-local paths. Version 1.1.1 introduced a self-managed pinned NVIDIA CUDA/cuDNN runtime bootstrap, persistent logs, loadability diagnostics, and optional Authenticode signing support for Windows releases. An unsigned build may still trigger Windows SmartScreen.
+Version 1.3.1 improves file protection, queue recovery and model selection. Version 1.3.0 introduced word-level timestamps independently for TXT, SRT and JSON, plus relocation support for project-local paths. Version 1.1.1 introduced a self-managed pinned NVIDIA CUDA/cuDNN runtime bootstrap, persistent logs, loadability diagnostics, and optional Authenticode signing support for Windows releases. An unsigned build may still trigger Windows SmartScreen.
 
 Audiotext is a free, open-source, multi-worker Windows audio transcription application powered by Faster Whisper and designed for local NVIDIA CUDA processing.
 

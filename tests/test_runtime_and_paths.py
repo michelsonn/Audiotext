@@ -20,6 +20,47 @@ class RuntimeAndPathTests(unittest.TestCase):
             self.assertEqual(Path(resolved), model.resolve())
             self.assertEqual(origin, "custom")
 
+    def test_model_identity_is_exact_even_under_small_project(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve() / "small project" / "models"
+            def create(folder):
+                path = root / folder
+                path.mkdir(parents=True)
+                (path / "model.bin").touch()
+                (path / "config.json").touch()
+                return path
+            large = create("Systran--faster-whisper-large-v3")
+            create("faster-whisper-medium.en")
+            config = {"model": {"download_root": str(root), "search_buzz_cache": False}}
+            with mock.patch.object(engine, "common_buzz_model_roots", return_value=[]) as buzz:
+                for name, result in (("small", "small"), ("medium", "medium"),
+                                     ("Systran/faster-whisper-large-v3", str(large))):
+                    with self.subTest(name=name):
+                        config["model"]["name"] = name
+                        self.assertEqual(engine.resolve_model(config)[0], result)
+                small = create("models--Systran--faster-whisper-small/snapshots/abc")
+                config["model"]["name"] = "small"
+                self.assertEqual(engine.resolve_model(config)[0], str(small))
+                buzz.assert_not_called()
+
+    @unittest.skipUnless(engine.os.name == "nt", "Windows DLL search")
+    def test_repeated_diagnostics_reuse_paths_and_load_reported_dlls(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            runtime = root / "runtime" / "cuda"
+            runtime.mkdir(parents=True)
+            for name in engine.CUDA_REQUIRED_DLLS:
+                (runtime / name).touch()
+            with mock.patch.object(engine, "APP_DIR", root), mock.patch.dict(
+                engine.os.environ, PATH=str(root)), mock.patch.object(
+                engine.ctypes, "WinDLL") as load, mock.patch.object(engine.os, "add_dll_directory") as register:
+                report = engine.cuda_runtime_load_report({})
+                before = engine.os.environ["PATH"], register.call_count, load.call_count
+                for _ in range(5):
+                    engine.cuda_runtime_load_report({})
+                self.assertEqual(before, (engine.os.environ["PATH"], register.call_count, load.call_count))
+                self.assertEqual([c.args[0] for c in load.call_args_list], list(report["found"].values()))
+
     def test_managed_runtime_is_first_search_path(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)

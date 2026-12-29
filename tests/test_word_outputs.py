@@ -105,3 +105,52 @@ class WordExportTests(unittest.TestCase):
             other.touch()
             with self.assertRaisesRegex(ValueError, "другому"):
                 engine.plan_outputs(other, self.base, self.outputs, True, True)
+
+    def test_unrecognized_nonempty_output_requires_overwrite(self):
+        for suffix, data in (
+                (".words.srt", b"personal notes"),
+                (".words.srt", b"1\n00:00:02,100 --> 00:00:01,000\nword"),
+                (".words.srt", b"1\n00:00:00,100 --> 00:00:01,000\nword\n\n2\ninvalid"),
+                (".words.txt", b"personal notes"),
+                (".words.txt", b"\xff\xfeT\x00")):
+            with self.subTest(suffix=suffix):
+                path = engine.output_path(self.base, suffix)
+                path.write_bytes(data)
+                with self.assertRaisesRegex(ValueError, "перезапис"):
+                    self.plan()
+                self.assertEqual(path.read_bytes(), data)
+                self.assertEqual(self.plan(force=True).action, "transcribe")
+                path.unlink()
+
+    def test_changes_during_processing_abort_export(self):
+        for change in ("source", "new_result", "edited_result"):
+            with self.subTest(change=change):
+                self.base = self.root / change
+                target = engine.output_path(self.base, ".words.srt")
+                if change == "edited_result":
+                    target.write_bytes(b"before")
+                task = self.plan(force=change == "edited_result")
+                if change == "source":
+                    self.source.write_bytes(b"replacement recording")
+                else:
+                    target.write_bytes(b"my edits")
+                data = engine.build_json_payload(task, self.segments, self.config, "transcription")
+                with self.assertRaisesRegex(ValueError, "измен"):
+                    engine.write_requested_outputs(task, self.segments, data)
+                self.assertFalse(task.txt_path.exists())
+                self.assertFalse(task.json_path.exists())
+                if change != "source":
+                    self.assertEqual(target.read_bytes(), b"my edits")
+                    target.unlink()
+
+    def test_long_valid_output_name(self):
+        path = self.root / ("a" * 218 + ".txt")
+        engine.atomic_write_text(path, "ok")
+        self.assertEqual(path.read_bytes(), b"ok")
+
+    def test_invalid_owner_is_not_a_path(self):
+        task = self.plan()
+        engine.write_json(task.json_path, {"source": {"path": 13}, "segments": []})
+        with self.assertRaisesRegex(ValueError, "перезапис"):
+            self.plan()
+        self.assertEqual(self.plan(force=True).action, "transcribe")

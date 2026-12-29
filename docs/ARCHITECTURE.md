@@ -1,4 +1,4 @@
-# Архитектура Audiotext 1.3.0
+# Архитектура Audiotext 1.3.1
 
 - `audiotext/app.py` — GUI, очередь, настройки, прогресс, диагностика, отображение ошибок и запуск runtime-bootstrap.
 - `audiotext/engine.py` — движок Faster Whisper: модель, CUDA search path, транскрибация, VAD, атомарная запись TXT/SRT/JSON.
