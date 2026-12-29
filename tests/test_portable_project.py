@@ -19,7 +19,7 @@ class PortableTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "Windows Python launchers")
     def test_move_with_spaces_and_non_latin_name_twice(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "original"
+            root = Path(tmp).resolve() / "original"
             venv.EnvBuilder(with_pip=True).create(root / ".buildenv")
             for folder in ("Другой каталог", "final"):
                 dest = root.with_name(folder)
@@ -33,6 +33,8 @@ class PortableTests(unittest.TestCase):
                 self.assertEqual(snapshot, [p.read_bytes() for p in files])
                 self.assertIn(str(env).encode(), snapshot[1])
                 self.assertIn(str(env).encode(), snapshot[2])
-                subprocess.run([env / "Scripts/pip.exe", "--version"], check=True, stdout=subprocess.PIPE)
+                pip = subprocess.run([env / "Scripts/pip.exe", "--version"], check=True,
+                                     env=dict(os.environ, PYTHONIOENCODING="utf-8"), stdout=subprocess.PIPE)
+                self.assertIn(str(env).encode(), pip.stdout)
                 subprocess.run([env / "Scripts/python.exe", "-c",
                                 "import sys;assert sys.prefix==sys.argv[1]", str(env)], check=True)

@@ -178,7 +178,7 @@ def prepare(root=ROOT):
                 write_atomic(path, original)
         raise
     if changes:
-        print(f"Updated {len(changes)} local files for {root}")
+        print(f"Updated {len(changes)} local project files.")
 
 
 if __name__ == "__main__":

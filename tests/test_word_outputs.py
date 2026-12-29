@@ -11,7 +11,7 @@ class WordExportTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.root = Path(temp.name).resolve()
         self.source = self.root / "Мой.звонок.wav"
         self.source.write_bytes(b"test")
         self.base = self.source.with_suffix("")
