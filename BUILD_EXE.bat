@@ -6,10 +6,12 @@ set "NO_PAUSE=0"
 if /I "%~1"=="--no-pause" set "NO_PAUSE=1"
 
 echo =============================================================
-echo Audiotext 1.1.1 - Windows portable EXE build
+echo Audiotext 1.3.0 - Windows portable EXE build
 echo =============================================================
 
-set "BOOTSTRAP_PY="
+call PREPARE_PROJECT.bat
+if errorlevel 1 goto :error
+set "BOOTSTRAP_PY=%AUDIOTEXT_LOCAL_PY%"
 
 rem Prefer the already working Audiotext development environment.
 if exist ".venv\Scripts\python.exe" set "BOOTSTRAP_PY=.venv\Scripts\python.exe"
@@ -47,7 +49,8 @@ if errorlevel 1 goto :error
 if errorlevel 1 goto :error
 
 echo Cleaning previous application build...
-rmdir /s /q build 2>nul
+rem Keep unrelated QA reports under build.
+rmdir /s /q "build\Audiotext" 2>nul
 rmdir /s /q dist 2>nul
 
 echo Building Audiotext...

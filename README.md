@@ -4,7 +4,13 @@
 
 Он рассчитан на локальную обработку больших наборов файлов с NVIDIA GPU: файлы не отправляются в облако, а результаты сохраняются в TXT, SRT и JSON.
 
-> Текущий статус: ранняя публичная версия. Программа уже используется автором в реальной пакетной обработке, но перед массовым распространением желательно дополнительное тестирование на разных компьютерах.
+## Скачать Audiotext 1.3.0 для Windows x64
+
+- [Установщик EXE](https://github.com/michelsonn/Audiotext/releases/download/v1.3.0/Audiotext_Setup_1.3.0.exe)
+- [Переносимая версия ZIP](https://github.com/michelsonn/Audiotext/releases/download/v1.3.0/Audiotext-1.3.0-windows-x64.zip) — распакуйте всю папку и запустите Audiotext.exe.
+- [Описание версии и контрольные суммы SHA-256](https://github.com/michelsonn/Audiotext/releases/tag/v1.3.0)
+
+Требуется видеокарта NVIDIA. При первом запуске распознавания понадобится интернет для загрузки модели и недостающих библиотек. Сборка без цифровой подписи, поэтому Windows может показать предупреждение.
 
 ## Возможности
 
@@ -27,6 +33,22 @@
 - автоматическая проверка CUDA 12 / cuDNN 9 и загрузка закреплённого официального NVIDIA runtime при необходимости;
 - постоянные логи ошибок в `data\logs`;
 - подробная диагностика CUDA DLL и двойной клик по ошибочной строке для просмотра причины.
+
+## Работа с очередью в 1.3.0
+
+«Запустить» обрабатывает ожидающие файлы и ошибки. «Повторить выбранные» ограничивает запуск выделенными строками. Готовые выбранные форматы сохраняются, пока выключена перезапись. Для нового распознавания с заменой результата включите «Перезаписывать выбранные форматы». При обычном запуске с перезаписью в план включаются и завершённые записи.
+
+Файл `call.manager.wav` даёт `call.manager.txt`. Если пути результата совпадут у двух источников, программа покажет их до обработки. В режиме зеркального вывода укажите обе папки. Для восстановления недостающего TXT/SRT Audiotext может использовать собственный JSON с совпадающими путём, размером и временем изменения источника.
+
+Отметьте нужные форматы и включите **«Пословные таймкоды»**. Вы можете выбрать любой один формат или несколько. Для `call.wav` появятся только отмеченные файлы.
+
+- `call.words.txt` — по строке на слово, например `[00:00:01.240 --> 00:00:01.620] Привет!`.
+- `call.words.srt` — по одному субтитру на слово.
+- `call.words.json` — схема 2 с массивом `words` в каждом сегменте, началом и концом слова в секундах и оценкой вероятности.
+
+Границы слов оценивает Faster Whisper, они могут отличаться от произнесённых. Такой режим может работать дольше. Обычные TXT, SRT и `.segments.json` сохраняются отдельно. Переключение режима позволяет запустить уже готовые строки ещё раз. Для добавления формата в том же режиме нажмите «Повторить выбранные». Проверенный JSON с пословными метками из версии 1.2.0 подходит для восстановления без повторного распознавания.
+
+В режиме языка `auto` результат определения записывается в `transcription.detected_language`. Слова привязаны ко времени внутри одной записи. Объединение каналов выполняется отдельно.
 
 ## Рекомендуемая модель
 
@@ -61,6 +83,12 @@ RUN_DEV.bat
 
 Скрипт создаст локальное окружение `.venv`, установит зависимости и запустит приложение.
 
+## Перенос папки
+
+Закройте программу и консоли, перенесите папку целиком, включая скрытые окружения, `data` и `models`. Обычные команды запуска и сборки вызывают `PREPARE_PROJECT.bat` сами. Перед прямым запуском Python или работой из IDE вызовите его один раз из нового каталога. Локальный Python и уже установленные зависимости сохраняются. На другом компьютере системный Python, драйвер и Inno Setup могут потребовать установки.
+
+У готовой portable-версии достаточно перенести весь каталог с EXE. Запустите новую версию до первого переноса, чтобы она сохранила расположение папки. Внешние записи и модели сохраняют абсолютные пути. Старые результаты без сведений о переносе могут потребовать проверки вручную.
+
 ## Сборка portable-версии
 
 Запустите:
@@ -88,7 +116,7 @@ BUILD_RELEASE.bat
 Скрипт сначала соберёт приложение, затем создаст:
 
 ```text
-release\Audiotext_Setup_1.1.1.exe
+release\Audiotext_Setup_1.3.0.exe
 ```
 
 Установщик ставит Audiotext в пользовательскую папку `%LOCALAPPDATA%\Programs\Audiotext`, поэтому приложение может сохранять модели и настройки без прав администратора.
@@ -138,10 +166,10 @@ Audiotext\
 3. Упакуйте целиком `dist\Audiotext` в файл вида:
 
 ```text
-Audiotext-1.1.1-windows-x64.zip
+Audiotext-1.3.0-windows-x64.zip
 ```
 
-4. Создайте GitHub Release с тегом `v1.1.1` и приложите ZIP и `Audiotext_Setup_1.1.1.exe`.
+4. Создайте GitHub Release с тегом `v1.3.0` и приложите ZIP и `Audiotext_Setup_1.3.0.exe`.
 5. Не добавляйте модели, `.venv`, `.buildenv`, `build`, `dist` и пользовательские настройки в сам репозиторий.
 
 Подробная последовательность: [`docs/GITHUB_PUBLISHING.md`](docs/GITHUB_PUBLISHING.md).
@@ -173,7 +201,7 @@ Copyright © 2026 Mikhail Zuev
 
 ## English
 
-Version 1.1.1 adds a self-managed pinned NVIDIA CUDA/cuDNN runtime bootstrap, persistent logs, loadability diagnostics, and optional Authenticode signing support for Windows releases. An unsigned build may still trigger Windows SmartScreen.
+Version 1.3.0 offers word-level timestamps independently for TXT, SRT and JSON, plus relocation support for project-local paths. Version 1.1.1 introduced a self-managed pinned NVIDIA CUDA/cuDNN runtime bootstrap, persistent logs, loadability diagnostics, and optional Authenticode signing support for Windows releases. An unsigned build may still trigger Windows SmartScreen.
 
 Audiotext is a free, open-source, multi-worker Windows audio transcription application powered by Faster Whisper and designed for local NVIDIA CUDA processing.
 

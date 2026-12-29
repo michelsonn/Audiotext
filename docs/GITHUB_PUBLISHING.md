@@ -64,16 +64,16 @@ dist\Audiotext
 в:
 
 ```text
-Audiotext-1.1.1-windows-x64.zip
+Audiotext-1.3.0-windows-x64.zip
 ```
 
 ## 6. GitHub Release
 
 1. Откройте **Releases → Draft a new release**.
-2. Создайте тег `v1.1.1`.
-3. Название: `Audiotext 1.1.1`.
+2. Создайте тег `v1.3.0`.
+3. Название: `Audiotext 1.3.0`.
 4. Вставьте текст из `.github/RELEASE_TEMPLATE.md` и отредактируйте его.
-5. Прикрепите `Audiotext-1.1.1-windows-x64.zip` и `Audiotext_Setup_1.1.1.exe`.
+5. Прикрепите `Audiotext-1.3.0-windows-x64.zip` и `Audiotext_Setup_1.3.0.exe`.
 6. До публикации проверьте подпись бинарников. Если доверенный сертификат не настроен, явно считайте сборку неподписанной — SmartScreen может показать предупреждение.
 7. Отметьте релиз как pre-release, пока он не проверен на нескольких компьютерах.
 

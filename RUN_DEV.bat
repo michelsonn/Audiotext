@@ -2,6 +2,12 @@
 setlocal EnableExtensions
 cd /d "%~dp0"
 
+call PREPARE_PROJECT.bat
+if errorlevel 1 exit /b 1
+if not exist ".venv\Scripts\python.exe" if defined AUDIOTEXT_LOCAL_PY (
+  "%AUDIOTEXT_LOCAL_PY%" -m venv .venv
+  if errorlevel 1 exit /b 1
+)
 set "PY="
 if exist ".venv\Scripts\python.exe" set "PY=.venv\Scripts\python.exe"
 if not defined PY (

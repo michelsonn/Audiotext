@@ -14,6 +14,8 @@ Audiotext использует стороннее программное обе�
 - транзитивные зависимости, включая `tokenizers`, `onnxruntime` и другие пакеты, регулируются собственными лицензиями.
 
 
+В дистрибутиве 1.2.0 тексты LGPL/GPL и лицензия CTranslate2 входят в `_internal/licenses`. Лицензии из Python-пакетов сохранены в каталогах `*.dist-info` и самих библиотек. Qt/PySide6 поставляются в виде отдельных динамических библиотек. Ссылки на исходные проекты: [Qt](https://download.qt.io/archive/qt/), [Qt for Python](https://download.qt.io/official_releases/QtForPython/), [PyAV](https://github.com/PyAV-Org/PyAV), [FFmpeg](https://ffmpeg.org/download.html), [CTranslate2](https://github.com/OpenNMT/CTranslate2).
+
 ## NVIDIA CUDA/cuDNN runtime
 
 Audiotext 1.1.1 может по явному согласию пользователя скачать официальные NVIDIA Windows redistributables cuBLAS и cuDNN с `developer.download.nvidia.com`. Эти компоненты не входят в исходный Git-репозиторий и регулируются лицензиями NVIDIA. При загрузке Audiotext извлекает поставляемые NVIDIA `LICENSE.txt` в `runtime\licenses`.

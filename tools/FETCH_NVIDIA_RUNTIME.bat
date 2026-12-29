@@ -1,6 +1,8 @@
 @echo off
 setlocal EnableExtensions
 cd /d "%~dp0\.."
+call PREPARE_PROJECT.bat
+if errorlevel 1 exit /b 1
 set "PY="
 if exist ".venv\Scripts\python.exe" set "PY=.venv\Scripts\python.exe"
 if not defined PY if exist ".buildenv\Scripts\python.exe" set "PY=.buildenv\Scripts\python.exe"

@@ -1,6 +1,6 @@
 # Установщик Audiotext
 
-Audiotext 1.1.1 включает проект установщика для Inno Setup 6.
+Audiotext 1.3.0 включает проект установщика для Inno Setup 6.
 
 ## Почему установка выполняется в LocalAppData
 
@@ -14,7 +14,7 @@ Audiotext хранит модели, настройки, очередь и уп�
 4. Готовый файл появится здесь:
 
 ```text
-release\Audiotext_Setup_1.1.1.exe
+release\Audiotext_Setup_1.3.0.exe
 ```
 
 `BUILD_INSTALLER.bat` можно запускать отдельно, если `dist\Audiotext` уже собрана. Скрипт ищет Inno Setup в PATH, Program Files, LocalAppData, реестре и каталогах WinGet.

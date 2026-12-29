@@ -6,7 +6,7 @@ set "NO_PAUSE=0"
 if /I "%~1"=="--no-pause" set "NO_PAUSE=1"
 
 echo =============================================================
-echo Audiotext 1.1.1 - Windows installer build
+echo Audiotext 1.3.0 - Windows installer build
 echo =============================================================
 
 if not exist "dist\Audiotext\Audiotext.exe" (
@@ -44,13 +44,13 @@ if not exist "release" mkdir "release"
 "%ISCC%" "installer\Audiotext.iss"
 if errorlevel 1 goto :error
 
-if not exist "release\Audiotext_Setup_1.1.1.exe" (
-  echo ERROR: Inno Setup finished but release\Audiotext_Setup_1.1.1.exe was not created.
+if not exist "release\Audiotext_Setup_1.3.0.exe" (
+  echo ERROR: Inno Setup finished but release\Audiotext_Setup_1.3.0.exe was not created.
   goto :error
 )
 
 echo.
-echo READY: release\Audiotext_Setup_1.1.1.exe
+echo READY: release\Audiotext_Setup_1.3.0.exe
 if "%NO_PAUSE%"=="0" pause
 exit /b 0
 

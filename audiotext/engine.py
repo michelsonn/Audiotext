@@ -8,6 +8,7 @@ import datetime as dt
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -24,7 +25,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Optional, Sequence
 
 APP_NAME = "Audiotext"
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.3.0"
 PACKAGE_DIR = Path(__file__).resolve().parent
 
 
@@ -85,6 +86,7 @@ class SegmentData:
     no_speech_prob: Optional[float] = None
     compression_ratio: Optional[float] = None
     temperature: Optional[float] = None
+    words: Optional[list[dict[str, Any]]] = None
 
 
 @dataclass
@@ -129,6 +131,8 @@ class Task:
     relative_path: str
     batch_number: Optional[int]
     channel: Optional[str]
+    verified_json: Optional[tuple[list[SegmentData], dict[str, Any]]] = None
+    word_times: bool = False
 
 
 @dataclass
@@ -421,22 +425,39 @@ def parse_srt(path: Path) -> list[SegmentData]:
     return segments
 
 
+def valid_interval(start: Any, end: Any) -> bool:
+    return all(type(v) in (int, float) and math.isfinite(v) for v in (start, end)) and 0 <= start <= end
+
+
+def validate_words(words: Any) -> None:
+    if not isinstance(words, list) or not words:
+        raise ValueError("Нет пословных таймкодов для распознанного сегмента")
+    for word in words:
+        if (not isinstance(word, dict) or not isinstance(word.get("word"), str)
+                or not word["word"].strip() or not valid_interval(word.get("start"), word.get("end"))):
+            raise ValueError("Некорректные пословные таймкоды")
+
+
 def segments_from_json(path: Path) -> tuple[list[SegmentData], dict[str, Any]]:
     payload = load_json(path)
-    raw_segments = payload.get("segments", [])
-    segments = [
-        SegmentData(
-            index=int(item.get("index", idx + 1)),
-            start=float(item["start"]),
-            end=float(item["end"]),
-            text=str(item.get("text", "")),
-            avg_logprob=item.get("avg_logprob"),
-            no_speech_prob=item.get("no_speech_prob"),
-            compression_ratio=item.get("compression_ratio"),
-            temperature=item.get("temperature"),
-        )
-        for idx, item in enumerate(raw_segments)
-    ]
+    if not isinstance(payload, dict) or not isinstance(payload.get("segments"), list):
+        raise ValueError("Ожидался объект JSON с массивом segments")
+    version = payload.get("schema_version", 1)
+    if type(version) is not int or version not in (1, 2):
+        raise ValueError(f"Неизвестная версия JSON: {version}")
+    segments = []
+    for index, item in enumerate(payload["segments"], 1):
+        if (not isinstance(item, dict) or not valid_interval(item.get("start"), item.get("end"))
+                or not isinstance(item.get("text"), str)):
+            raise ValueError(f"Некорректный сегмент {index}")
+        if version == 2:
+            validate_words(item.get("words"))
+        segments.append(SegmentData(
+            index=int(item.get("index", index)), start=item["start"], end=item["end"],
+            text=item["text"], avg_logprob=item.get("avg_logprob"),
+            no_speech_prob=item.get("no_speech_prob"), compression_ratio=item.get("compression_ratio"),
+            temperature=item.get("temperature"), words=item.get("words") if version == 2 else None,
+        ))
     return segments, payload
 
 
@@ -467,9 +488,9 @@ def is_valid_json(path: Path) -> bool:
     if not path.exists() or not path.is_file():
         return False
     try:
-        payload = load_json(path)
-        return isinstance(payload.get("segments"), list)
-    except (OSError, ValueError, TypeError):
+        segments_from_json(path)
+        return True
+    except (OSError, ValueError, TypeError, OverflowError):
         return False
 
 
@@ -569,11 +590,82 @@ def make_output_base(source: Path, options: RunOptions) -> Path:
     return (options.output_root / relative).with_suffix("")
 
 
+def output_path(base: Path, suffix: str) -> Path:
+    return base.with_name(base.name + suffix)
+
+
+PLAIN_SUFFIXES = (".txt", ".srt", ".segments.json")
+WORD_SUFFIXES = (".words.txt", ".words.srt", ".words.json")
+
+
+def project_relative(path: Path) -> Optional[str]:
+    try:
+        return path.resolve().relative_to(APP_DIR).as_posix()
+    except ValueError:
+        return None
+
+
+def verified_export(path: Path, source: Path, stat: os.stat_result, force: bool):
+    """Only use data known to belong to this recording, including after a folder move."""
+    try:
+        segments, payload = segments_from_json(path)
+    except (ValueError, TypeError, OverflowError, UnicodeError) as exc:
+        if force:
+            return None
+        raise ValueError(f"Некорректный {path.name}. Для замены включите перезапись: {exc}") from exc
+    original = payload.get("source")
+    if isinstance(original, dict) and original.get("path"):
+        same_file = Path(original["path"]).resolve() == source.resolve()
+        fresh = (original.get("size_bytes") == stat.st_size
+                 and original.get("mtime_ns") == stat.st_mtime_ns)
+        if not same_file:
+            local = project_relative(source)
+            if not (local and original.get("project_relative") == local and fresh
+                    and project_relative(path) and not project_relative(Path(original["path"]))):
+                raise ValueError(f"{path.name} принадлежит другому исходному файлу: {original['path']}")
+        if fresh and not force:
+            return segments, payload
+    if not force:
+        raise ValueError(f"Исходник изменился или происхождение {path.name} не подтверждено. Проверьте файл и включите перезапись.")
+    return None
+
+
+def plan_outputs(source: Path, base: Path, outputs: dict[str, bool], force: bool,
+                 word_times: bool = False) -> Task | TaskResult:
+    stat = source.stat()
+    suffixes = WORD_SUFFIXES if word_times else PLAIN_SUFFIXES
+    txt, srt, js = (output_path(base, ext) for ext in suffixes)
+    cached = verified_export(js, source, stat, force) if js.exists() else None
+    if cached and word_times and cached[1].get("schema_version") != 2:
+        raise ValueError(f"В {js.name} нет пословных меток. Включите перезапись для обновления JSON.")
+    needs_json = outputs["json"] and not cached
+    # Audiotext 1.2 stored optional word alignments in the regular JSON.
+    # A segment-only export must never be used to invent word timings.
+    if not force and not cached and (word_times or not needs_json):
+        alternate = output_path(base, (PLAIN_SUFFIXES if word_times else WORD_SUFFIXES)[2])
+        if alternate.is_file():
+            try:
+                candidate = verified_export(alternate, source, stat, False)
+            except (OSError, ValueError, TypeError):
+                candidate = None
+            if candidate and candidate[1].get("schema_version") == 2:
+                cached = candidate
+    silence = bool(cached and not cached[0])
+    task = Task(source, base, txt, srt, js,
+                outputs["txt"] and (force or not is_valid_txt(txt, silence)),
+                outputs["srt"] and (force or not is_valid_srt(srt, silence)),
+                needs_json, "regenerate_from_json" if cached else "transcribe",
+                source.name, None, None, cached, word_times)
+    if not (task.needs_txt or task.needs_srt or task.needs_json):
+        return TaskResult(source, base, "success", "skip", 0.0, "Already complete")
+    return task
+
+
 def build_task(source: Path, options: RunOptions, force: bool = False) -> Optional[Task]:
     output_base = make_output_base(source, options)
-    txt_path = Path(str(output_base) + ".txt")
-    srt_path = Path(str(output_base) + ".srt")
-    json_path = Path(str(output_base) + ".segments.json")
+    txt_path = output_path(output_base, ".txt")
+    srt_path = output_path(output_base, ".srt")
+    json_path = output_path(output_base, ".segments.json")
 
     json_ok = is_valid_json(json_path)
     allow_empty = False
@@ -663,7 +755,12 @@ def find_collisions(tasks: Sequence[Task]) -> dict[str, list[Task]]:
     for task in tasks:
         key = str(task.output_base.resolve()).casefold()
         by_base.setdefault(key, []).append(task)
-    return {key: group for key, group in by_base.items() if len(group) > 1}
+    # call.words.wav in normal mode and call.wav in word mode share TXT/SRT paths.
+    conflicts = {key: group for key, group in by_base.items() if len(group) > 1}
+    for key, group in by_base.items():
+        if key + ".words" in by_base:
+            conflicts[key] = group + by_base[key + ".words"]
+    return conflicts
 
 
 def determine_state_dir(options: RunOptions) -> Path:
@@ -680,17 +777,26 @@ def build_json_payload(
     audio_duration: Optional[float] = None,
     duration_after_vad: Optional[float] = None,
     model_path: Optional[str] = None,
+    detected_language: Optional[str] = None,
 ) -> dict[str, Any]:
     st = task.source.stat()
     transcription_cfg = config.get("transcription", {})
+    word_times = bool(transcription_cfg.get("word_timestamps")) and source_kind == "transcription"
+    records = [asdict(segment) for segment in segments]
+    for record in records:
+        if word_times:
+            validate_words(record["words"])
+        else:
+            record.pop("words")
     return {
-        "schema_version": 1,
+        "schema_version": 2 if word_times else 1,
         "created_at": utc_now(),
         "generator": {"name": APP_NAME, "version": APP_VERSION},
         "source_kind": source_kind,
         "source": {
             "path": str(task.source.resolve()),
             "relative_path": task.relative_path,
+            "project_relative": project_relative(task.source),
             "size_bytes": st.st_size,
             "mtime_ns": st.st_mtime_ns,
         },
@@ -701,6 +807,7 @@ def build_json_payload(
             "compute_type": config.get("model", {}).get("compute_type", "float16"),
         },
         "transcription": {
+            "detected_language": detected_language,
             "language": transcription_cfg.get("language", "ru"),
             "task": transcription_cfg.get("task", "transcribe"),
             "beam_size": transcription_cfg.get("beam_size", 5),
@@ -714,7 +821,7 @@ def build_json_payload(
             "duration_seconds": audio_duration,
             "duration_after_vad_seconds": duration_after_vad,
         },
-        "segments": [asdict(segment) for segment in segments],
+        "segments": records,
     }
 
 
@@ -723,10 +830,23 @@ def write_requested_outputs(
     segments: Sequence[SegmentData],
     payload: dict[str, Any],
 ) -> None:
+    cues = segments
+    if task.word_times and (task.needs_txt or task.needs_srt):
+        cues = []
+        for segment in segments:
+            validate_words(segment.words)
+            for word in segment.words:
+                cues.append(SegmentData(len(cues) + 1, word["start"], word["end"], normalize_text(word["word"])))
     if task.needs_txt:
-        atomic_write_text(task.txt_path, segments_to_txt(segments))
+        if task.word_times:
+            def stamp(t):
+                return format_srt_timestamp(t).replace(",", ".")
+            text = "\r\n".join(f"[{stamp(c.start)} --> {stamp(c.end)}] {c.text}" for c in cues)
+        else:
+            text = segments_to_txt(cues)
+        atomic_write_text(task.txt_path, text)
     if task.needs_srt:
-        atomic_write_text(task.srt_path, segments_to_srt(segments))
+        atomic_write_text(task.srt_path, segments_to_srt(cues))
     if task.needs_json:
         write_json(task.json_path, payload)
 
@@ -1023,9 +1143,11 @@ class ModelRuntime:
             transcription_cfg = self.config.get("transcription", {})
             vad_cfg = transcription_cfg.get("vad", {})
             hotwords = load_hotwords(self.config)
+            language = (transcription_cfg.get("language", "ru") or "auto").strip().lower()
+            word_times = bool(transcription_cfg.get("word_timestamps", False))
             segments_gen, info = self.model.transcribe(
                 str(task.source),
-                language=str(transcription_cfg.get("language", "ru")),
+                language=None if language == "auto" else language,
                 task=str(transcription_cfg.get("task", "transcribe")),
                 beam_size=int(transcription_cfg.get("beam_size", 5)),
                 best_of=int(transcription_cfg.get("best_of", 5)),
@@ -1035,7 +1157,7 @@ class ModelRuntime:
                 condition_on_previous_text=bool(
                     transcription_cfg.get("condition_on_previous_text", True)
                 ),
-                word_timestamps=False,
+                word_timestamps=word_times,
                 vad_filter=self.vad_enabled,
                 vad_parameters=(
                     dict(vad_cfg.get("parameters", {}))
@@ -1046,10 +1168,9 @@ class ModelRuntime:
                 log_progress=False,
             )
             audio_duration = float(getattr(info, "duration", 0.0) or 0.0)
-            raw_segments = []
+            segments: list[SegmentData] = []
             last_progress = -1
             for item in segments_gen:
-                raw_segments.append(item)
                 if progress_callback is not None and audio_duration > 0:
                     # Segment end timestamps use the original audio timeline.
                     # Reserve the final 5% for output generation and disk writes.
@@ -1057,16 +1178,17 @@ class ModelRuntime:
                     if progress > last_progress:
                         progress_callback(progress)
                         last_progress = progress
-            if progress_callback is not None and last_progress < 95:
-                progress_callback(95)
-
-            segments: list[SegmentData] = []
-            for item in raw_segments:
                 text = normalize_text(item.text)
                 if not text:
                     continue
+                words = None
+                if word_times:
+                    words = [{"word": w.word, "start": float(w.start), "end": float(w.end),
+                              "probability": float(w.probability)} for w in (item.words or [])]
+                    validate_words(words)
                 segments.append(
                     SegmentData(
+                        words=words,
                         index=len(segments) + 1,
                         start=float(item.start),
                         end=float(item.end),
@@ -1077,6 +1199,8 @@ class ModelRuntime:
                         temperature=getattr(item, "temperature", None),
                     )
                 )
+            if progress_callback is not None and last_progress < 95:
+                progress_callback(95)
             duration_after_vad = getattr(info, "duration_after_vad", None)
             if progress_callback is not None:
                 progress_callback(97)
@@ -1088,6 +1212,7 @@ class ModelRuntime:
                 audio_duration=audio_duration,
                 duration_after_vad=duration_after_vad,
                 model_path=self.model_reference,
+                detected_language=getattr(info, "language", None),
             )
             write_requested_outputs(task, segments, payload)
             if progress_callback is not None:
@@ -1140,7 +1265,7 @@ def process_task(
         if task.action == "regenerate_from_json":
             if progress_callback is not None:
                 progress_callback(50)
-            segments, payload = segments_from_json(task.json_path)
+            segments, payload = task.verified_json or segments_from_json(task.json_path)
             write_requested_outputs(task, segments, payload)
             if progress_callback is not None:
                 progress_callback(100)

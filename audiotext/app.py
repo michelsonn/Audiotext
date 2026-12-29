@@ -10,7 +10,7 @@ import subprocess
 import sys
 import threading
 import traceback
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -59,6 +59,10 @@ def populate_model_combo(combo: QComboBox, current_ref: str) -> None:
         combo.setCurrentIndex(-1)
         combo.setEditText(current_ref)
 
+    if combo.property("has_custom_handler"):
+        return
+    combo.setProperty("has_custom_handler", True)
+
     def handle_preset(index: int) -> None:
         if combo.itemData(index) == "__custom__":
             combo.setCurrentIndex(-1)
@@ -73,7 +77,7 @@ def selected_model_ref(combo: QComboBox) -> str:
     index = combo.currentIndex()
     if index >= 0:
         data = combo.itemData(index)
-        if data and data != "__custom__":
+        if data and data != "__custom__" and combo.currentText() == combo.itemText(index):
             return str(data)
     return combo.currentText().strip()
 
@@ -145,14 +149,45 @@ def portable_settings() -> QSettings:
     ini_path = data_root() / "settings.ini"
     settings = QSettings(str(ini_path), QSettings.IniFormat)
     # One-time migration of the old registry-backed preferences. Large model
-    # directories are deliberately not copied automatically. Existing absolute
-    # model_path values remain valid until the user moves/reselects the model.
+    # directories are deliberately not copied automatically.
     if not ini_path.exists() or not settings.allKeys():
         legacy = QSettings(ORG_NAME, APP_NAME)
         for key in legacy.allKeys():
             settings.setValue(key, legacy.value(key))
         settings.sync()
+    relocate_settings(settings)
     return settings
+
+
+def relocate_settings(settings):
+    root = app_root()
+    old = Path(settings.value("project_root", str(root)))
+    if old != root and old.is_absolute() and old != Path(old.anchor):
+        for key in ("last_source", "last_output", "model_path"):
+            raw = settings.value(key, "")
+            if raw and Path(raw).is_relative_to(old):
+                relative = Path(raw).relative_to(old)
+                if ".." not in relative.parts:
+                    settings.setValue(key, str(root / relative))
+    settings.setValue("project_root", str(root))
+    settings.sync()
+
+
+def queue_path(path: Path) -> str:
+    local = engine.project_relative(path)
+    return "@app/" + local if local else str(path)
+
+
+def restore_path(value: str) -> Path:
+    if not isinstance(value, str) or not value:
+        raise ValueError("Некорректный путь в очереди")
+    if value.startswith("@app/"):
+        relative = Path(value[5:])
+        path = (app_root() / relative).resolve()
+        if relative.anchor or ".." in relative.parts or not path.is_relative_to(app_root()):
+            raise ValueError("Некорректный локальный путь в очереди")
+        return path
+    return Path(value).resolve()
 
 
 def prevent_sleep(enable: bool) -> None:
@@ -177,9 +212,9 @@ TEXT = {
         "output_mode": "Сохранение", "alongside": "Рядом с аудио",
         "mirror": "Зеркальная структура", "output_folder": "Папка результатов",
         "all_audio": "Все аудиофайлы рекурсивно", "model": "Модель",
-        "language": "Язык распознавания", "workers": "Воркеры", "vad": "Использовать VAD",
+        "language": "Язык распознавания", "workers": "Одновременно", "vad": "Использовать VAD",
         "txt": "TXT", "srt": "SRT", "json": "Служебный JSON",
-        "overwrite": "Перезаписывать готовые TXT/SRT", "ui_language": "Язык интерфейса",
+        "overwrite": "Перезаписывать выбранные форматы", "ui_language": "Язык интерфейса",
         "model_path": "Локальная модель", "download": "Скачать модель",
         "browse_model": "Указать папку модели", "diagnostics": "Диагностика",
         "export_report": "Экспортировать отчёт", "preview": "Предпросмотр",
@@ -204,7 +239,7 @@ TEXT = {
         "alongside": "Next to audio", "mirror": "Mirrored structure", "output_folder": "Output folder",
         "all_audio": "All audio files recursively", "model": "Model", "language": "Recognition language",
         "workers": "Workers", "vad": "Use VAD", "txt": "TXT", "srt": "SRT",
-        "json": "Service JSON", "overwrite": "Overwrite existing TXT/SRT",
+        "json": "Service JSON", "overwrite": "Overwrite selected formats",
         "ui_language": "Interface language", "model_path": "Local model", "download": "Download model",
         "browse_model": "Select model folder", "diagnostics": "Diagnostics",
         "export_report": "Export report", "preview": "Preview", "resume_title": "Unfinished queue",
@@ -228,6 +263,7 @@ class QueueItem:
     status: str = "waiting"
     progress: int = 0
     message: str = ""
+    word_times: bool = False
 
 
 class DropTable(QTableWidget):
@@ -271,8 +307,10 @@ class ProcessingThread(QThread):
     overall = Signal(int, int)
     fatal = Signal(str)
 
+    runtimeRequired = Signal()
+
     def __init__(self, items: list[QueueItem], config: dict[str, Any], workers: int, vad: bool,
-                 outputs: dict[str, bool], force: bool):
+                 outputs: dict[str, bool], force: bool, check_cuda: bool = False):
         super().__init__()
         self.items = items
         self.config = config
@@ -282,52 +320,71 @@ class ProcessingThread(QThread):
         self.force = force
         self.stop_requested = threading.Event()
 
-    def request_soft_stop(self): self.stop_requested.set()
+        self.check_cuda = check_cuda
+        self.runtime_ready = threading.Event()
+        self.runtime_allowed = False
+
+    def allow_runtime(self, allowed: bool):
+        self.runtime_allowed = allowed
+        self.runtime_ready.set()
+
+    def request_soft_stop(self):
+        self.stop_requested.set()
+        self.runtime_ready.set()
 
     def _task(self, q: QueueItem):
-        source = q.source
-        base = q.output_base
-        txt, srt, js = base.with_suffix(".txt"), base.with_suffix(".srt"), base.with_suffix(".segments.json")
-        task = engine.Task(
-            source=source, output_base=base, txt_path=txt, srt_path=srt, json_path=js,
-            needs_txt=self.outputs["txt"] and (self.force or not engine.is_valid_txt(txt, True)),
-            needs_srt=self.outputs["srt"] and (self.force or not engine.is_valid_srt(srt, True)),
-            needs_json=self.outputs["json"] and (self.force or not engine.is_valid_json(js)),
-            action="transcribe", relative_path=source.name, batch_number=None, channel=None,
-        )
-        if not (task.needs_txt or task.needs_srt or task.needs_json):
-            return engine.TaskResult(source, base, "success", "skip", 0.0, "Already complete")
-        return task
+        return engine.plan_outputs(q.source, q.output_base, self.outputs, self.force,
+                                   self.config.get("transcription", {}).get("word_timestamps", False))
 
     def run(self):
         try:
             runtime = engine.ModelRuntime(self.config, self.workers, self.vad)
-            pending = [(i, self._task(q)) for i, q in enumerate(self.items)]
-            done_count = 0
+            next_index = completed = 0
+            futures = {}
             with ThreadPoolExecutor(max_workers=self.workers) as pool:
-                futures = {}
-                for i, task_or_result in pending:
-                    if self.stop_requested.is_set(): break
-                    self.itemStarted.emit(i)
-                    if isinstance(task_or_result, engine.TaskResult):
-                        self.itemFinished.emit(i, True, task_or_result.message, str(task_or_result.output_base))
-                        done_count += 1; self.overall.emit(done_count, len(pending)); continue
-                    def progress_callback(value: int, item_index: int = i) -> None:
-                        self.itemProgress.emit(item_index, value)
+                while next_index < len(self.items) or futures:
+                    while (next_index < len(self.items) and len(futures) < self.workers
+                           and not self.stop_requested.is_set()):
+                        index = next_index
+                        next_index += 1
+                        item = self.items[index]
+                        try:
+                            task = self._task(item)
+                            if isinstance(task, engine.TaskResult):
+                                self.itemFinished.emit(index, True, task.message, str(item.output_base))
+                            else:
+                                if task.action == "transcribe" and self.check_cuda:
+                                    self.runtimeRequired.emit()
+                                    self.runtime_ready.wait()
+                                    self.check_cuda = False
+                                    if not self.runtime_allowed or self.stop_requested.is_set():
+                                        self.stop_requested.set()
+                                        break
+                                self.itemStarted.emit(index)
+                                callback = lambda value, i=index: self.itemProgress.emit(i, value)
+                                future = pool.submit(engine.process_task, task, runtime, self.config, callback)
+                                futures[future] = index
+                                continue
+                        except Exception as exc:
+                            logging.exception("Ошибка подготовки %s", item.source)
+                            self.itemFinished.emit(index, False, str(exc), str(item.output_base))
+                        completed += 1
+                        self.overall.emit(completed, len(self.items))
 
-                    futures[pool.submit(
-                        engine.process_task,
-                        task_or_result,
-                        runtime,
-                        self.config,
-                        progress_callback,
-                    )] = i
-                for future in as_completed(futures):
-                    i = futures[future]
-                    result = future.result()
-                    ok = result.status == "success"
-                    self.itemFinished.emit(i, ok, result.message, str(result.output_base))
-                    done_count += 1; self.overall.emit(done_count, len(pending))
+                    if not futures:
+                        break
+                    finished, _ = wait(futures, return_when=FIRST_COMPLETED)
+                    for future in finished:
+                        index = futures.pop(future)
+                        try:
+                            result = future.result()
+                            ok, message = result.status == "success", result.message
+                        except Exception as exc:
+                            logging.exception("Ошибка обработки %s", self.items[index].source)
+                            ok, message = False, str(exc)
+                        self.itemFinished.emit(index, ok, message, str(self.items[index].output_base))
+                        completed += 1
+                        self.overall.emit(completed, len(self.items))
         except Exception:
             logging.exception("Критическая ошибка ProcessingThread")
             self.fatal.emit(traceback.format_exc())
@@ -390,13 +447,29 @@ class ModelDownloadThread(QThread):
 
 class PreviewDialog(QDialog):
     def __init__(self, base: Path, parent=None):
-        super().__init__(parent); self.setWindowTitle("Audiotext — Preview"); self.resize(900, 650)
-        tabs = QTabWidget();
-        for title, suffix in [("TXT", ".txt"), ("SRT", ".srt"), ("JSON", ".segments.json")]:
-            edit = QPlainTextEdit(); edit.setReadOnly(True); p = base.with_suffix(suffix)
-            try: edit.setPlainText(p.read_text(encoding="utf-8-sig") if p.exists() else "File not found")
-            except Exception as exc: edit.setPlainText(str(exc))
-            tabs.addTab(edit, title)
+        super().__init__(parent); self.setWindowTitle("Audiotext — " + parent.t("preview") if parent else "Audiotext"); self.resize(900, 650)
+        tabs = QTabWidget()
+        preferred = bool(parent and parent.words.isChecked())
+        first = {}
+        for words in (False, True):
+            suffixes = engine.WORD_SUFFIXES if words else engine.PLAIN_SUFFIXES
+            for title, suffix in zip(("TXT", "SRT", "JSON"), suffixes):
+                path = engine.output_path(base, suffix)
+                if not path.is_file():
+                    continue
+                edit = QPlainTextEdit()
+                edit.setReadOnly(True)
+                try:
+                    edit.setPlainText(path.read_text(encoding="utf-8-sig"))
+                except (OSError, UnicodeError) as exc:
+                    edit.setPlainText(str(exc))
+                if words:
+                    title += parent.tr_ui(" · слова", " · words") if parent else " · words"
+                first.setdefault(words, tabs.count())
+                tabs.addTab(edit, title)
+        if not first:
+            tabs.addTab(QLabel(parent.tr_ui("Файл ещё не создан", "File not created") if parent else "—"), "—")
+        tabs.setCurrentIndex(first.get(preferred, 0))
         lay = QVBoxLayout(self); lay.addWidget(tabs)
 
 
@@ -450,6 +523,7 @@ class SettingsDialog(QDialog):
         if not repo:
             QMessageBox.warning(self, APP_NAME, "Укажите Hugging Face ID модели или выберите готовый вариант.")
             return
+        repo = {"small": "Systran/faster-whisper-small", "medium": "Systran/faster-whisper-medium"}.get(repo, repo)
         target = models_root() / repo.replace("/", "--")
         self.download_btn.setEnabled(False); self.dl = ModelDownloadThread(repo, target); self.dl.progressText.connect(self.download_status.setText)
         self.dl.completed.connect(lambda p: (self.model_path.setText(p), self.download_status.setText("Готово"), self.download_btn.setEnabled(True)))
@@ -501,7 +575,15 @@ class SettingsDialog(QDialog):
         if p: Path(p).write_text(self.diag_text.toPlainText(), encoding="utf-8")
     def save(self):
         self.settings.setValue("ui_language", self.ui_lang.currentData()); self.settings.setValue("recognition_language", self.rec_lang.currentText().strip())
-        self.settings.setValue("model_ref", selected_model_ref(self.model_combo)); self.settings.setValue("model_path", self.model_path.text().strip()); self.accept()
+        path = self.model_path.text().strip()
+        preset = selected_model_ref(self.model_combo)
+        if path != self.settings.value("model_path", ""):
+            self.settings.setValue("use_local_model", bool(path))
+        elif preset != self.settings.value("model_ref", DEFAULT_MODEL_REF):
+            self.settings.setValue("use_local_model", False)
+        self.settings.setValue("model_ref", preset)
+        self.settings.setValue("model_path", path)
+        self.accept()
 
 
 class MainWindow(QMainWindow):
@@ -509,9 +591,20 @@ class MainWindow(QMainWindow):
         super().__init__(); self.settings = portable_settings(); self.lang = self.settings.value("ui_language", "ru")
         self.items: list[QueueItem] = []; self.worker_thread = None; self.runtime_thread = None; self.runtime_dialog = None; self.setWindowTitle(f"Audiotext {__version__}"); self.resize(1180, 760)
         icon = QIcon(str(resource_path("Audiotext.ico"))); self.setWindowIcon(icon)
+        self._rows = {}
+        self._run_items = []
+        self._active_sources = set()
+        self._quit_after_run = False
+        self._queue_writable = True
+        self._queue_timer = QTimer(self)
+        self._queue_timer.setSingleShot(True)
+        self._queue_timer.timeout.connect(self.save_queue)
         self._build_ui(); self._build_tray(icon); self._apply_style(); self._restore_table_columns(); self.restore_state(); self.retranslate()
 
     def t(self, key): return TEXT.get(self.lang, TEXT["ru"]).get(key, key)
+    def tr_ui(self, ru, en):
+        return en if self.lang == "en" else ru
+
     def _build_ui(self):
         self.tabs = QTabWidget(); self.setCentralWidget(self.tabs); self.files_tab = QWidget(); self.folder_tab = QWidget(); self.tabs.addTab(self.files_tab, ""); self.tabs.addTab(self.folder_tab, "")
         self.settings_btn = QPushButton(); self.settings_btn.setObjectName("settingsCornerButton")
@@ -520,9 +613,14 @@ class MainWindow(QMainWindow):
         self.table = DropTable(); self.table.filesDropped.connect(self.handle_drop); self.table.cellDoubleClicked.connect(self.preview_row)
         self.add_files_btn = QPushButton(); self.add_files_btn.clicked.connect(self.add_files); self.add_folder_files_btn = QPushButton(); self.add_folder_files_btn.clicked.connect(self.add_folder_to_queue)
         self.remove_btn = QPushButton(); self.remove_btn.clicked.connect(self.remove_selected); self.clear_done_btn = QPushButton(); self.clear_done_btn.clicked.connect(self.clear_done)
-        top = QHBoxLayout(); [top.addWidget(w) for w in (self.add_files_btn, self.add_folder_files_btn, self.remove_btn, self.clear_done_btn)]; top.addStretch()
+        self.retry_selected = QPushButton()
+        self.retry_selected.clicked.connect(self.start_selected)
+        self.retry_errors = QPushButton()
+        self.retry_errors.clicked.connect(self.start_errors)
+        top = QHBoxLayout(); [top.addWidget(w) for w in (self.add_files_btn, self.add_folder_files_btn, self.remove_btn, self.clear_done_btn, self.retry_selected, self.retry_errors)]; top.addStretch()
         self.quick_box = QGroupBox(); qf = QGridLayout(self.quick_box)
-        self.model = QComboBox(); populate_model_combo(self.model, str(self.settings.value("model_ref", DEFAULT_MODEL_REF)))
+        self.model = QComboBox()
+        self.load_main_models()
         self.workers = QSpinBox()
         self.workers.setRange(1, 32)
         self.workers.setSingleStep(1)
@@ -539,15 +637,32 @@ class MainWindow(QMainWindow):
         self.txt = QCheckBox("TXT"); self.txt.setChecked(False)
         self.srt = QCheckBox("SRT"); self.srt.setChecked(False)
         self.js = QCheckBox("JSON"); self.js.setChecked(False)
-        qf.addWidget(QLabel("Model"),0,0); qf.addWidget(self.model,0,1,1,3); qf.addWidget(QLabel("Workers"),1,0); qf.addWidget(self.workers,1,1); qf.addWidget(self.vad,1,2); qf.addWidget(self.force,1,3); qf.addWidget(self.txt,2,1); qf.addWidget(self.srt,2,2); qf.addWidget(self.js,2,3)
+        self.model_label = QLabel()
+        self.workers_label = QLabel()
+        qf.addWidget(self.model_label,0,0); qf.addWidget(self.model,0,1,1,3); qf.addWidget(self.workers_label,1,0); qf.addWidget(self.workers,1,1); qf.addWidget(self.vad,1,2); qf.addWidget(self.force,1,3); qf.addWidget(self.txt,2,1); qf.addWidget(self.srt,2,2); qf.addWidget(self.js,2,3)
+        self.words = QCheckBox()
+        self._mode_chosen = False
+        self.words.toggled.connect(self._mode_changed)
+        qf.addWidget(self.words, 3, 1, 1, 3)
+        self.plan_label = QLabel()
+        self.plan_label.setWordWrap(True)
+        self.plan_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.model.currentTextChanged.connect(self.update_plan)
+        self.workers.valueChanged.connect(self.update_plan)
+        for option in (self.txt, self.srt, self.js, self.force, self.words):
+            option.toggled.connect(self.update_plan)
         self.start_btn = QPushButton(); self.start_btn.clicked.connect(self.start_processing); self.stop_btn = QPushButton(); self.stop_btn.setEnabled(False); self.stop_btn.clicked.connect(self.stop_processing)
         self.overall = QProgressBar(); self.overall.setRange(0,100); self.status_label = QLabel("")
         bottom = QHBoxLayout(); bottom.addWidget(self.start_btn); bottom.addWidget(self.stop_btn); bottom.addWidget(self.overall,1); bottom.addWidget(self.status_label)
-        fl = QVBoxLayout(self.files_tab); fl.addLayout(top); fl.addWidget(self.table,1); fl.addWidget(self.quick_box); fl.addLayout(bottom)
+        fl = QVBoxLayout(self.files_tab); fl.addLayout(top); fl.addWidget(self.table,1); fl.addWidget(self.quick_box); fl.addWidget(self.plan_label); fl.addLayout(bottom)
         # folder tab
         form = QFormLayout(); self.source_edit = QLineEdit(self.settings.value("last_source", "")); sb = QPushButton(); sb.clicked.connect(self.choose_source); sr = QHBoxLayout(); sr.addWidget(self.source_edit); sr.addWidget(sb); self.source_btn = sb
         self.output_mode = QComboBox(); self.output_mode.addItem("Рядом с аудио", "alongside"); self.output_mode.addItem("Зеркальная структура", "mirror"); self.output_edit = QLineEdit(self.settings.value("last_output", "")); ob = QPushButton(); ob.clicked.connect(self.choose_output); orow = QHBoxLayout(); orow.addWidget(self.output_edit); orow.addWidget(ob); self.output_btn = ob
-        form.addRow("Источник", sr); form.addRow("Сохранение", self.output_mode); form.addRow("Результаты", orow)
+        self.folder_labels = [QLabel() for _ in range(3)]
+        for label, field in zip(self.folder_labels, (sr, self.output_mode, orow)):
+            form.addRow(label, field)
+        self.output_mode.currentIndexChanged.connect(self.update_output_controls)
+        self.update_output_controls()
         self.folder_hint = QLabel(); self.scan_btn = QPushButton("Добавить найденные файлы в очередь"); self.scan_btn.clicked.connect(self.scan_folder)
         fol = QVBoxLayout(self.folder_tab); fol.addLayout(form); fol.addWidget(self.folder_hint); fol.addWidget(self.scan_btn); fol.addStretch()
         # Главное меню намеренно не используется: настройки доступны справа от вкладок.
@@ -565,7 +680,22 @@ class MainWindow(QMainWindow):
             self.settings.setValue(f"table_column_{index}", self.table.columnWidth(index))
 
     def _build_tray(self, icon):
-        self.tray = QSystemTrayIcon(icon, self); m = QMenu(); show = QAction("Audiotext", self); show.triggered.connect(self.showNormal); quit_a = QAction("Exit", self); quit_a.triggered.connect(QApplication.quit); m.addAction(show); m.addAction(quit_a); self.tray.setContextMenu(m); self.tray.activated.connect(lambda r: self.showNormal() if r == QSystemTrayIcon.DoubleClick else None); self.tray.show()
+        self.tray = QSystemTrayIcon(icon, self); m = QMenu(self); show = QAction("Audiotext", self); show.triggered.connect(self.showNormal); quit_a = QAction("Exit", self); quit_a.triggered.connect(self.quit_safely); m.addAction(show); m.addAction(quit_a); self.tray.setContextMenu(m); self.tray.activated.connect(lambda r: self.showNormal() if r == QSystemTrayIcon.DoubleClick else None); self.tray.show()
+    def quit_safely(self):
+        if self.runtime_thread and self.runtime_thread.isRunning():
+            self._quit_after_run = True
+            self.runtime_thread.request_cancel()
+            return
+        if self._active_sources:
+            self._quit_after_run = True
+            self.stop_processing()
+            if self.runtime_thread and self.runtime_thread.isRunning():
+                self.runtime_thread.request_cancel()
+            return
+        self.save_queue()
+        self._save_table_columns()
+        QApplication.quit()
+
     def _apply_style(self):
         up_arrow = resource_path("spin_up.svg").as_posix()
         down_arrow = resource_path("spin_down.svg").as_posix()
@@ -709,8 +839,57 @@ class MainWindow(QMainWindow):
         """.replace("__SPIN_UP__", up_arrow).replace("__SPIN_DOWN__", down_arrow)); self.start_btn.setObjectName("primary")
 
     def retranslate(self):
+        self.retry_selected.setText(self.tr_ui("Повторить выбранные", "Retry selected"))
+        self.retry_errors.setText(self.tr_ui("Повторить ошибки", "Retry errors"))
+        self.words.setText(self.tr_ui("Пословные таймкоды", "Word timestamps"))
+        self.words.setToolTip(self.tr_ui(
+            "TXT — строка на слово, SRT — субтитр на слово, JSON — массив слов. Файлы сохраняются отдельно с пометкой .words.",
+            "TXT — one line per word, SRT — one cue per word, JSON — word arrays. Saved separately as .words files."))
+        self.model_label.setText(self.t("model"))
+        self.workers_label.setText(self.t("workers"))
+        for label, key in zip(self.folder_labels, ("source_folder", "output_mode", "output_folder")):
+            label.setText(self.t(key))
+        for i, key in enumerate(("alongside", "mirror")):
+            self.output_mode.setItemText(i, self.t(key))
+        self.scan_btn.setText(self.tr_ui("Добавить найденные файлы в очередь", "Add files to queue"))
+        self.refresh_table()
         self.tabs.setTabText(0,self.t("files")); self.tabs.setTabText(1,self.t("folders")); self.table.setHorizontalHeaderLabels([self.t("file"),self.t("status"),self.t("progress"),self.t("output")])
         self.add_files_btn.setText(self.t("add_files")); self.add_folder_files_btn.setText(self.t("add_folder")); self.remove_btn.setText(self.t("remove")); self.clear_done_btn.setText(self.t("clear_done")); self.start_btn.setText(self.t("start")); self.stop_btn.setText(self.t("stop")); self.vad.setText(self.t("vad")); self.force.setText(self.t("overwrite")); self.quick_box.setTitle(self.t("advanced")); self.source_btn.setText(self.t("choose")); self.output_btn.setText(self.t("choose")); self.folder_hint.setText(self.t("folder_mode_hint")); self.settings_btn.setText(self.t("settings"))
+
+    def load_main_models(self):
+        local = self.settings.value("model_path", "")
+        preset = str(self.settings.value("model_ref", DEFAULT_MODEL_REF))
+        populate_model_combo(self.model, preset)
+        if local:
+            self.model.addItem(f"{self.t('model_path')}: {local}", local)
+            if self.settings.value("use_local_model", True, type=bool):
+                self.model.setCurrentIndex(self.model.count() - 1)
+
+    def update_output_controls(self):
+        mirror = self.output_mode.currentData() == "mirror"
+        self.output_edit.setEnabled(mirror)
+        self.output_btn.setEnabled(mirror)
+
+    def update_plan(self):
+        candidates = self._run_items if self._active_sources else self._default_items()
+        formats = [box.text() for box in (self.txt, self.srt, self.js) if box.isChecked()]
+        if formats and self.words.isChecked():
+            formats = [f".words.{fmt.lower()}" for fmt in formats]
+        alongside = all(q.output_base.parent == q.source.parent for q in candidates)
+        destination = (self.tr_ui("рядом с аудио", "next to audio") if alongside
+                       else self.tr_ui("папки в столбце «Результат»", "folders in the Output column"))
+        model = selected_model_ref(self.model)
+        self.plan_label.setText(self.tr_ui(
+            f"Файлов: {len(candidates)} · {', '.join(formats) or 'выберите формат'} · одновременно: {self.workers.value()} · {destination}\nМодель: {model}",
+            f"Files: {len(candidates)} · {', '.join(formats) or 'select a format'} · parallel: {self.workers.value()} · {destination}\nModel: {model}"))
+        self.model.setToolTip(model)
+
+    def _mode_changed(self, _checked):
+        self._mode_chosen = True
+
+    def _default_items(self):
+        return [q for q in self.items if self.force.isChecked() or q.status in ("waiting", "error")
+                or (self._mode_chosen and q.status == "done" and q.word_times != self.words.isChecked())]
 
     def add_files(self):
         filt = "Audio (" + " ".join("*"+e for e in SUPPORTED) + ")"
@@ -733,32 +912,43 @@ class MainWindow(QMainWindow):
         self.refresh_table(); self.save_queue()
     def refresh_table(self):
         self.table.setRowCount(len(self.items))
+        self._rows = {q.source: r for r, q in enumerate(self.items)}
         for r, q in enumerate(self.items):
-            progress_text = self.t("error") if q.status == "error" else f"{q.progress}%"
-            vals = [q.source.name, self.t(q.status), progress_text, str(q.output_base.parent)]
-            for c, v in enumerate(vals):
-                item = QTableWidgetItem(v)
-                if q.message and q.status == "error":
-                    item.setToolTip(q.message)
-                self.table.setItem(r, c, item)
-        # Не пересчитываем ширину автоматически: пользователь может свободно менять её мышью.
+            self.paint_row(r, q)
+        self.update_plan()
+
+    def paint_row(self, row, item):
+        progress = self.t("error") if item.status == "error" else f"{item.progress}%"
+        values = (item.source.name, self.t(item.status), progress, str(item.output_base.parent))
+        for column, text in enumerate(values):
+            cell = self.table.item(row, column)
+            if cell is None:
+                cell = QTableWidgetItem()
+                self.table.setItem(row, column, cell)
+            cell.setText(text)
+            cell.setToolTip(item.message if item.status == "error" else str(item.source))
+
     def remove_selected(self):
         rows=sorted({i.row() for i in self.table.selectedIndexes()}, reverse=True)
         for r in rows:
-            if 0<=r<len(self.items) and self.items[r].status!="running": self.items.pop(r)
+            if 0 <= r < len(self.items) and self.items[r].source not in self._active_sources: self.items.pop(r)
         self.refresh_table(); self.save_queue()
-    def clear_done(self): self.items=[q for q in self.items if q.status not in ("done","error")]; self.refresh_table(); self.save_queue()
+    def clear_done(self): self.items=[q for q in self.items if q.status != "done"]; self.refresh_table(); self.save_queue()
     def choose_source(self):
-        p=QFileDialog.getExistingDirectory(self,"Source",self.source_edit.text() or str(Path.home()))
+        p=QFileDialog.getExistingDirectory(self,self.t("source_folder"),self.source_edit.text() or str(Path.home()))
         if p: self.source_edit.setText(p); self.settings.setValue("last_source",p)
     def choose_output(self):
-        p=QFileDialog.getExistingDirectory(self,"Output",self.output_edit.text() or str(Path.home()))
+        p=QFileDialog.getExistingDirectory(self,self.t("output_folder"),self.output_edit.text() or str(Path.home()))
         if p: self.output_edit.setText(p); self.settings.setValue("last_output",p)
     def scan_folder(self):
-        src=Path(self.source_edit.text().strip())
+        if not self.source_edit.text().strip():
+            QMessageBox.warning(self, APP_NAME, self.t("source_folder")); return
+        src=Path(self.source_edit.text().strip()).resolve()
         if not src.is_dir(): QMessageBox.warning(self,APP_NAME,"Исходная папка не найдена"); return
+        if self.output_mode.currentData() == "mirror" and not self.output_edit.text().strip():
+            QMessageBox.warning(self, APP_NAME, self.t("output_folder")); return
         files=[x for x in src.rglob("*") if x.is_file() and x.suffix.lower() in engine.SUPPORTED_AUDIO_EXTENSIONS]
-        mode=self.output_mode.currentData(); out=Path(self.output_edit.text().strip()) if mode=="mirror" else None
+        mode=self.output_mode.currentData(); out=Path(self.output_edit.text().strip()).resolve() if mode=="mirror" else None
         existing={q.source.resolve() for q in self.items}
         for p in sorted(files,key=engine.natural_sort_key):
             if p.resolve() in existing: continue
@@ -766,10 +956,11 @@ class MainWindow(QMainWindow):
             self.items.append(QueueItem(p,base)); existing.add(p.resolve())
         self.refresh_table(); self.save_queue(); self.tabs.setCurrentIndex(0)
     def build_config(self):
-        model_path=self.settings.value("model_path",""); model_ref=model_path if model_path and Path(model_path).is_dir() else selected_model_ref(self.model)
+        model_ref = selected_model_ref(self.model)
+        model_path = model_ref if model_ref == self.settings.value("model_path", "") or Path(model_ref).is_dir() else ""
         return {
             "model":{"name":model_ref,"device":"cuda","device_index":0,"compute_type":"float16","download_root":str(models_root()),"search_buzz_cache":False,"local_path":model_path or ""},
-            "transcription":{"language":self.settings.value("recognition_language","ru"),"task":"transcribe","beam_size":5,"best_of":5,"temperature":[0.0,0.2,0.4,0.6,0.8,1.0],"condition_on_previous_text":True,"hotwords_file":"","vad":{"enabled":self.vad.isChecked(),"parameters":{"threshold":0.5,"min_silence_duration_ms":2000,"speech_pad_ms":400}}},
+            "transcription":{"language":self.settings.value("recognition_language","ru"),"task":"transcribe","beam_size":5,"best_of":5,"temperature":[0.0,0.2,0.4,0.6,0.8,1.0],"condition_on_previous_text":True,"hotwords_file":"","word_timestamps":self.words.isChecked(),"vad":{"enabled":self.vad.isChecked(),"parameters":{"threshold":0.5,"min_silence_duration_ms":2000,"speech_pad_ms":400}}},
             "runtime":{"cuda_dll_dirs":[]},"cuda":{"extra_dll_dirs":[]},"output":{"write_txt":self.txt.isChecked(),"write_srt":self.srt.isChecked(),"write_json":self.js.isChecked()}
         }
     def _windows_runtime_ready_or_install(self, config: dict[str, Any]) -> bool:
@@ -825,21 +1016,28 @@ class MainWindow(QMainWindow):
         dialog.canceled.connect(self.runtime_thread.request_cancel)
         self.runtime_thread.completed.connect(self._runtime_install_done)
         self.runtime_thread.failed.connect(self._runtime_install_failed)
+        self.runtime_thread.finished.connect(self._runtime_thread_finished)
         self.runtime_thread.start()
+
+    def _runtime_thread_finished(self):
+        if self._quit_after_run:
+            self.quit_safely()
 
     def _runtime_install_done(self, _manifest: str):
         if self.runtime_dialog:
             self.runtime_dialog.setValue(100)
             self.runtime_dialog.close()
-        self.start_btn.setEnabled(True)
         logging.info("Managed NVIDIA runtime installed successfully")
         QMessageBox.information(self, APP_NAME, self.t("runtime_ready"))
-        QTimer.singleShot(0, self.start_processing)
+        ready = engine.cuda_runtime_load_report(self.worker_thread.config)["ok"]
+        self.worker_thread.allow_runtime(ready)
+        if not ready:
+            QMessageBox.warning(self, APP_NAME, self.t("runtime_missing_title"))
 
     def _runtime_install_failed(self, details: str):
         if self.runtime_dialog:
             self.runtime_dialog.close()
-        self.start_btn.setEnabled(True)
+        self.worker_thread.allow_runtime(False)
         short = details.strip().splitlines()[-1] if details.strip() else "Неизвестная ошибка"
         QMessageBox.critical(
             self, APP_NAME,
@@ -847,108 +1045,142 @@ class MainWindow(QMainWindow):
             f"\n\nПодробности записаны в:\n{latest_log_path() or (data_root() / 'logs')}"
         )
 
+    def start_selected(self):
+        rows = sorted({i.row() for i in self.table.selectedIndexes()})
+        self.launch([self.items[i] for i in rows])
+
+    def start_errors(self):
+        self.launch([q for q in self.items if q.status == "error"])
+
     def start_processing(self):
-        selected=[q for q in self.items if q.status in ("waiting","error")]
-        if not selected:
+        self.launch(self._default_items())
+
+    def launch(self, selected):
+        if self._active_sources or not selected:
+            return
+        if not selected_model_ref(self.model):
+            QMessageBox.warning(self, APP_NAME, self.tr_ui("Выберите модель", "Select a model"))
             return
         if not (self.txt.isChecked() or self.srt.isChecked() or self.js.isChecked()):
             QMessageBox.warning(self, APP_NAME, self.t("select_output"))
             return
-        config = self.build_config()
-        if not self._windows_runtime_ready_or_install(config):
-            return
-        self.settings.setValue("workers",self.workers.value())
-        self.settings.setValue("model_ref",selected_model_ref(self.model))
+        selected_sources = {q.source for q in selected}
+        conflicts = engine.find_collisions(self.items)
+        for group in conflicts.values():
+            if selected_sources.intersection(q.source for q in group):
+                names = "\n".join(str(q.source) for q in group)
+                QMessageBox.warning(self, APP_NAME, self.tr_ui(
+                    "Совпадают пути результатов. Переименуйте один файл или измените папку вывода:",
+                    "Output paths conflict. Rename one input or change its output folder:") + "\n" + names)
+                return
+        self.settings.setValue("workers", self.workers.value())
+        model = selected_model_ref(self.model)
+        local = bool(model and model == self.settings.value("model_path", ""))
+        self.settings.setValue("use_local_model", local)
+        if not local:
+            self.settings.setValue("model_ref", model)
+        self._run_items = list(selected)
+        self._active_sources = selected_sources
+        self._completed_in_run = self._progress_sum = 0
+        self._fatal = False
+        for item in selected:
+            item.status, item.progress, item.message = "waiting", 0, ""
+        self.refresh_table()
+        self.save_queue()
         prevent_sleep(True)
-        self.start_btn.setEnabled(False)
+        for control in (self.start_btn, self.retry_selected, self.retry_errors, self.quick_box, self.settings_btn):
+            control.setEnabled(False)
         self.stop_btn.setEnabled(True)
-        self.worker_thread=ProcessingThread(
-            selected,
-            config,
-            self.workers.value(),
-            self.vad.isChecked(),
-            {"txt":self.txt.isChecked(),"srt":self.srt.isChecked(),"json":self.js.isChecked()},
-            self.force.isChecked(),
-        )
-        mapping={id(q):self.items.index(q) for q in selected}
-        self._run_items=selected
-        self._run_indices=[mapping[id(q)] for q in selected]
-        self._completed_in_run=0
+        self.worker_thread = ProcessingThread(
+            self._run_items, self.build_config(), self.workers.value(), self.vad.isChecked(),
+            {"txt": self.txt.isChecked(), "srt": self.srt.isChecked(), "json": self.js.isChecked()},
+            self.force.isChecked(), check_cuda=True)
         self.overall.setValue(0)
         self.status_label.setText(f"0/{len(selected)}")
-        self.worker_thread.itemStarted.connect(lambda i:self.mark_started(mapping[id(selected[i])]))
-        self.worker_thread.itemProgress.connect(lambda i,p:self.mark_progress(mapping[id(selected[i])],p))
-        self.worker_thread.itemFinished.connect(lambda i,ok,msg,out:self.mark_finished(mapping[id(selected[i])],ok,msg,out))
+        self.worker_thread.runtimeRequired.connect(self.check_runtime)
+        self.worker_thread.itemStarted.connect(self.mark_started)
+        self.worker_thread.itemProgress.connect(self.mark_progress)
+        self.worker_thread.itemFinished.connect(self.mark_finished)
         self.worker_thread.overall.connect(self.update_overall)
         self.worker_thread.fatal.connect(self.show_fatal)
         self.worker_thread.finished.connect(self.run_finished)
         self.worker_thread.start()
+
+    def check_runtime(self):
+        if self.worker_thread.stop_requested.is_set():
+            self.worker_thread.allow_runtime(False)
+            return
+        try:
+            if self._windows_runtime_ready_or_install(self.worker_thread.config):
+                self.worker_thread.allow_runtime(True)
+            elif self.runtime_dialog is None:
+                self.worker_thread.allow_runtime(False)
+        except Exception:
+            self.worker_thread.allow_runtime(False)
+            self.show_fatal(traceback.format_exc())
 
     def stop_processing(self):
         if self.worker_thread:
             self.worker_thread.request_soft_stop()
             self.stop_btn.setEnabled(False)
 
-    def mark_started(self, i):
-        self.items[i].status = "running"
-        self.items[i].progress = 0
-        self.refresh_table()
-        self._refresh_overall_progress()
-        self.save_queue()
+    def mark_started(self, index):
+        item = self._run_items[index]
+        item.status = "running"
+        self.paint_row(self._rows[item.source], item)
 
-    def mark_progress(self, i, progress):
-        if not (0 <= i < len(self.items)):
+    def mark_progress(self, index, progress):
+        item = self._run_items[index]
+        if item.status != "running" or item.source not in self._rows:
             return
-        value = max(0, min(99, int(progress)))
-        if value <= self.items[i].progress:
-            return
-        self.items[i].progress = value
-        cell = self.table.item(i, 2)
-        if cell is not None:
-            cell.setText(f"{value}%")
-        self._refresh_overall_progress()
+        value = max(item.progress, min(99, int(progress)))
+        self._progress_sum += value - item.progress
+        item.progress = value
+        self.table.item(self._rows[item.source], 2).setText(f"{value}%")
+        self.overall.setValue(self._progress_sum // len(self._run_items))
 
-    def mark_finished(self, i, ok, msg, out):
-        self.items[i].status = "done" if ok else "error"
-        # The task has finished even when it failed; the table displays
-        # "Ошибка" instead of a misleading percentage for failed rows.
-        self.items[i].progress = 100
-        self.items[i].message = msg
-        self.refresh_table()
-        self._refresh_overall_progress()
-        self.save_queue()
+    def mark_finished(self, index, ok, msg, out):
+        item = self._run_items[index]
+        self._progress_sum += 100 - item.progress
+        item.status, item.progress, item.message = ("done" if ok else "error"), 100, msg
+        if ok:
+            item.word_times = self.words.isChecked()
+        self.paint_row(self._rows[item.source], item)
+        self.overall.setValue(self._progress_sum // len(self._run_items))
+        if not self._queue_timer.isActive():
+            self._queue_timer.start(500)
 
-    def _refresh_overall_progress(self):
-        indices = getattr(self, "_run_indices", [])
-        if not indices:
-            return
-        total = sum(self.items[index].progress for index in indices if 0 <= index < len(self.items))
-        self.overall.setValue(int(total / len(indices)))
+    def update_overall(self, done, total):
+        self._completed_in_run = done
+        self.status_label.setText(f"{done}/{total}")
 
-    def update_overall(self, d, t):
-        self._completed_in_run = d
-        self.status_label.setText(f"{d}/{t}")
-        self._refresh_overall_progress()
     def show_fatal(self, text):
+        self._fatal = True
         logging.error("Fatal processing error:\n%s", text)
         QMessageBox.critical(self, APP_NAME, text + f"\n\nЛог: {latest_log_path() or ''}")
 
     def run_finished(self):
         prevent_sleep(False)
-        self.start_btn.setEnabled(True)
+        self._active_sources = set()
+        self.runtime_dialog = None
+        for control in (self.start_btn, self.retry_selected, self.retry_errors, self.quick_box, self.settings_btn):
+            control.setEnabled(True)
         self.stop_btn.setEnabled(False)
         self.save_queue()
-        errors = [self.items[i] for i in getattr(self, "_run_indices", []) if 0 <= i < len(self.items) and self.items[i].status == "error"]
+        self.update_plan()
+        errors = [q for q in self._run_items if q.status == "error"]
         if errors:
-            first = errors[0].message or "Подробности не записаны"
-            QMessageBox.warning(
-                self, APP_NAME,
-                f"{self.t('errors_done')}: {len(errors)}.\n\nПервая ошибка:\n{first}\n\n"
-                f"Дважды щёлкните по строке с ошибкой для подробностей.\nЛог: {latest_log_path() or ''}"
-            )
-            self.tray.showMessage(APP_NAME, self.t("errors_done"), QSystemTrayIcon.Warning, 5000)
+            QMessageBox.warning(self, APP_NAME, f"{self.t('errors_done')}: {len(errors)}\n\n{errors[0].message}\n\n{latest_log_path() or ''}")
+        if self._fatal or errors:
+            message = self.t("errors_done")
+        elif self.worker_thread.stop_requested.is_set():
+            message = self.tr_ui("Остановлено. Оставшиеся записи сохранены.", "Stopped. Remaining files are queued.")
         else:
-            self.tray.showMessage(APP_NAME,self.t("finished"),QSystemTrayIcon.Information,5000)
+            message = self.t("finished")
+        self.tray.showMessage(APP_NAME, message, QSystemTrayIcon.Warning if errors or self._fatal else QSystemTrayIcon.Information, 5000)
+
+        if self._quit_after_run:
+            self.quit_safely()
 
     def preview_row(self,row,col):
         if 0 <= row < len(self.items):
@@ -958,26 +1190,71 @@ class MainWindow(QMainWindow):
                 PreviewDialog(self.items[row].output_base,self).exec()
     def open_settings(self):
         d=SettingsDialog(self.settings,self)
-        if d.exec(): self.lang=self.settings.value("ui_language","ru"); populate_model_combo(self.model, str(self.settings.value("model_ref", DEFAULT_MODEL_REF))); self.retranslate()
+        if d.exec():
+            self.lang = self.settings.value("ui_language", "ru")
+            self.load_main_models()
+            self.retranslate()
     def save_queue(self):
-        payload=[{"source":str(q.source),"output_base":str(q.output_base),"status":q.status if q.status!="running" else "waiting","progress":q.progress if q.status!="running" else 0,"message":q.message} for q in self.items]
-        (data_root()/"queue.json").write_text(json.dumps(payload,ensure_ascii=False,indent=2),encoding="utf-8")
+        self._queue_timer.stop()
+        if not self._queue_writable:
+            return
+        payload = [{"source": queue_path(q.source), "output_base": queue_path(q.output_base),
+                    "status": q.status if q.status != "running" else "waiting",
+                    "progress": q.progress if q.status != "running" else 0,
+                    "message": q.message, "word_times": q.word_times} for q in self.items]
+        try:
+            engine.atomic_write_text(data_root() / "queue.json", json.dumps(payload, ensure_ascii=False, indent=2))
+        except OSError as exc:
+            logging.exception("Ошибка сохранения очереди")
+            self.status_label.setText(str(exc))
     def restore_state(self):
         p=data_root()/"queue.json"
         if not p.exists(): return
         try:
-            raw=json.loads(p.read_text(encoding="utf-8")); unfinished=any(x.get("status") in ("waiting","running","error") for x in raw)
-            load=True
-            if unfinished: load=QMessageBox.question(self,self.t("resume_title"),self.t("resume_text"),QMessageBox.Yes|QMessageBox.No)==QMessageBox.Yes
-            if load:
-                self.items=[QueueItem(Path(x["source"]),Path(x["output_base"]),x.get("status","waiting"),int(x.get("progress",0)),x.get("message","")) for x in raw if Path(x["source"]).exists()]
-                self.refresh_table()
-            else: p.unlink(missing_ok=True)
-        except Exception: pass
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(raw, list):
+                raise ValueError("Некорректная очередь")
+            items = []
+            seen = set()
+            for entry in raw:
+                source = restore_path(entry["source"])
+                if source in seen or not source.is_file():
+                    continue
+                seen.add(source)
+                status = entry.get("status", "waiting")
+                if status not in ("done", "error"):
+                    status = "waiting"
+                base = restore_path(entry["output_base"])
+                words = entry.get("word_times") is True
+                # Old versions wrote dotted names to truncated paths. Never adopt those ambiguous files.
+                if status == "done" and "." in base.name and not any(
+                    engine.output_path(base, ext).exists() for ext in (engine.WORD_SUFFIXES if words else engine.PLAIN_SUFFIXES)
+                ):
+                    status = "waiting"
+                items.append(QueueItem(source, base, status, 0 if status == "waiting" else 100, entry.get("message", ""), words))
+            unfinished = any(item.status != "done" for item in items)
+            if unfinished and QMessageBox.question(self, self.t("resume_title"), self.t("resume_text"),
+                                                    QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
+                return
+            self.items = items
+            self.refresh_table()
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            backup = p.with_name(f"queue.recovery-{dt.datetime.now():%Y%m%d-%H%M%S-%f}.json")
+            try:
+                p.rename(backup)
+                details = str(backup)
+            except OSError:
+                self._queue_writable = False
+                details = str(p)
+            logging.warning("Ошибка чтения очереди %s: %s", details, exc)
+            QMessageBox.warning(self, APP_NAME, self.tr_ui(
+                "Не удалось прочитать очередь. Исходный файл сохранён:", "Could not read queue. Original file retained:") + "\n" + details)
     def closeEvent(self,event):
         self.save_queue(); self._save_table_columns()
         if self.settings.value("minimize_to_tray",True,type=bool) and self.tray.isVisible(): self.hide(); event.ignore(); self.tray.showMessage(APP_NAME,"Audiotext работает в трее",QSystemTrayIcon.Information,2500)
-        else: event.accept()
+        else:
+            event.ignore()
+            self.quit_safely()
 
 
 def main():
